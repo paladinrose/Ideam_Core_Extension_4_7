@@ -22,8 +22,11 @@ void GeomorphologyTerrainGizmo::build_draw_list(
     if (!node || node->get_terrain_resource().is_null()) return;
 
     auto res = node->get_terrain_resource();
-    const float w_m = static_cast<float>(std::max(1, res->get_grid_width())) * res->get_cell_size_meters();
-    const float h_m = static_cast<float>(std::max(1, res->get_grid_height())) * res->get_cell_size_meters();
+    auto profile = res->get_seed_profile();
+    if (profile.is_null()) return;
+
+    const float w_m = static_cast<float>(std::max(1, profile->get_grid_width())) * profile->get_cell_size_meters();
+    const float h_m = static_cast<float>(std::max(1, profile->get_grid_height())) * profile->get_cell_size_meters();
 
     // Domain footprint wireframe & coarse elevation contour sample grid
     const godot::Vector3 center(w_m * 0.5f, 0.0f, h_m * 0.5f);
@@ -78,7 +81,9 @@ godot::Variant GeomorphologyTerrainGizmo::get_handle_value(
     (void)p_secondary;
     auto *node = godot::Object::cast_to<GeomorphologyTerrainNode3D>(p_target);
     if (!node || node->get_terrain_resource().is_null()) return 1.0f;
-    return node->get_terrain_resource()->get_cell_size_meters();
+    auto profile = node->get_terrain_resource()->get_seed_profile();
+    if (profile.is_null()) return 1.0f;
+    return profile->get_cell_size_meters();
 }
 
 void GeomorphologyTerrainGizmo::on_handle_drag_begin(
@@ -90,7 +95,9 @@ void GeomorphologyTerrainGizmo::on_handle_drag_begin(
     (void)p_ray;
     auto *node = godot::Object::cast_to<GeomorphologyTerrainNode3D>(p_target);
     if (!node || node->get_terrain_resource().is_null()) return;
-    drag_initial_cell_size_[node->get_instance_id()] = node->get_terrain_resource()->get_cell_size_meters();
+    auto profile = node->get_terrain_resource()->get_seed_profile();
+    if (profile.is_null()) return;
+    drag_initial_cell_size_[node->get_instance_id()] = profile->get_cell_size_meters();
 }
 
 void GeomorphologyTerrainGizmo::on_handle_drag_update(
@@ -104,6 +111,8 @@ void GeomorphologyTerrainGizmo::on_handle_drag_update(
     auto *node = godot::Object::cast_to<GeomorphologyTerrainNode3D>(p_target);
     if (!node || node->get_terrain_resource().is_null() || !p_ray.is_valid()) return;
     auto res = node->get_terrain_resource();
+    auto profile = res->get_seed_profile();
+    if (profile.is_null()) return;
     if (!drag_initial_cell_size_.has(node->get_instance_id())) {
         on_handle_drag_begin(p_target, p_handle_id, p_ray);
     }
@@ -113,9 +122,9 @@ void GeomorphologyTerrainGizmo::on_handle_drag_update(
     godot::Vector3 hit;
     if (ground_plane.intersects_ray(p_ray.origin, p_ray.normal, &hit)) {
         const godot::Vector3 local_hit = gt.affine_inverse().xform(hit);
-        const float gw = static_cast<float>(std::max(1, res->get_grid_width()));
+        const float gw = static_cast<float>(std::max(1, profile->get_grid_width()));
         const float new_cell = std::clamp(local_hit.x / gw, 0.25f, 250.0f);
-        res->set_cell_size_meters(new_cell);
+        profile->set_cell_size_meters(new_cell);
         node->update_gizmos();
     }
 }
@@ -133,17 +142,19 @@ void GeomorphologyTerrainGizmo::on_handle_drag_commit(
     const float prev = drag_initial_cell_size_[nid];
     drag_initial_cell_size_.erase(nid);
     auto res = node->get_terrain_resource();
+    auto profile = res->get_seed_profile();
+    if (profile.is_null()) return;
 
     if (p_cancel) {
-        res->set_cell_size_meters(prev);
+        profile->set_cell_size_meters(prev);
         node->update_gizmos();
         return;
     }
-    const float cur = res->get_cell_size_meters();
+    const float cur = profile->get_cell_size_meters();
     if (auto ur = resolve_undo_redo(); ur.is_valid()) {
         ur->create_action("Resize Terrain Cell Size");
-        ur->add_do_method(res.ptr(), "set_cell_size_meters", cur);
-        ur->add_undo_method(res.ptr(), "set_cell_size_meters", prev);
+        ur->add_do_method(profile.ptr(), "set_cell_size_meters", cur);
+        ur->add_undo_method(profile.ptr(), "set_cell_size_meters", prev);
         ur->commit_action(false);
     }
     node->update_gizmos();

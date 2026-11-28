@@ -18,8 +18,11 @@ void ClimatologyWeatherGizmo::build_draw_list(
     if (!node || node->get_atmosphere_resource().is_null()) return;
 
     auto res = node->get_atmosphere_resource();
-    const float w_m = static_cast<float>(std::max(1, res->get_grid_width())) * res->get_cell_size_meters();
-    const float h_m = static_cast<float>(std::max(1, res->get_grid_height())) * res->get_cell_size_meters();
+    auto profile = res->get_seed_profile();
+    if (profile.is_null()) return;
+
+    const float w_m = static_cast<float>(std::max(1, profile->get_grid_width())) * profile->get_cell_size_meters();
+    const float h_m = static_cast<float>(std::max(1, profile->get_grid_height())) * profile->get_cell_size_meters();
 
     r_out.add_wire_box(
         godot::Vector3(w_m * 0.5f, 1.0f, h_m * 0.5f),
@@ -31,7 +34,7 @@ void ClimatologyWeatherGizmo::build_draw_list(
     // 3D Wind Vector Arrows across a 5x5 atmospheric sample grid
     constexpr int kSamples = 5;
     const godot::Transform3D xf = node->get_global_transform();
-    const float arrow_scale = std::max(0.5f, res->get_cell_size_meters() * 0.25f);
+    const float arrow_scale = std::max(0.5f, profile->get_cell_size_meters() * 0.25f);
     for (int gz = 0; gz < kSamples; ++gz) {
         const float z = ((static_cast<float>(gz) + 0.5f) / static_cast<float>(kSamples)) * h_m;
         for (int gx = 0; gx < kSamples; ++gx) {

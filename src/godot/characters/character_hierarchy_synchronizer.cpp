@@ -96,7 +96,7 @@ void CharacterHierarchySynchronizer::synchronize(
     auto plan = inst->get_body_plan();
     const auto evaluated = inst->get_core_instance().evaluate_stack(plan->get_core_plan(), 3u);
 
-    std::unordered_map<uint32_t, const core::EvaluatedScaffoldNode3D *> scaffold_map;
+    std::unordered_map<uint32_t, const core::ScaffoldNodeEntry *> scaffold_map;
     for (const auto &sn : evaluated.evaluated_scaffold.nodes()) {
         scaffold_map[sn.node_id] = &sn;
     }
@@ -204,34 +204,72 @@ void CharacterHierarchySynchronizer::synchronize(
     }
     _assign_scene_owner(p_owner_node, features_root);
 
+    std::unordered_map<uint32_t, std::vector<const core::EvaluatedLandmarkFrame *>> landmark_frame_map;
+    for (const auto &lf : evaluated.landmark_frames) {
+        landmark_frame_map[lf.landmark_id].push_back(&lf);
+    }
+
+    const bool details_enabled = inst->get_details_enabled();
+    const auto &feature_overrides = inst->get_core_instance().detail_overrides().feature_overrides;
+
     std::unordered_set<std::string> active_feature_ids;
     for (const auto &feat : plan->get_core_plan().features()) {
-        const std::string id_str = "feature_anchor_" + std::to_string(feat.id);
-        active_feature_ids.insert(id_str);
-        const godot::String managed_id = godot::String::utf8(id_str.c_str());
+        auto it = landmark_frame_map.find(feat.parent_landmark_id);
+        if (it == landmark_frame_map.end() || it->second.empty()) continue;
 
-        auto *anchor = godot::Object::cast_to<godot::Node3D>(_find_managed_child(features_root, managed_id));
-        if (!anchor) {
-            anchor = memnew(godot::Node3D);
-            const godot::String fname = feat.name.empty()
-                ? (godot::String("Feature_") + godot::String::num_int64(feat.id))
-                : (godot::String::utf8(feat.name.c_str()) + godot::String("_Anchor"));
-            anchor->set_name(fname);
-            anchor->set_meta(META_MANAGED_ID, managed_id);
-            features_root->add_child(anchor);
-        }
-        _assign_scene_owner(p_owner_node, anchor);
+        const size_t copy_count = (feat.symmetry == core::LayerSymmetryPolicy::SYM_NONE) ? 1u : it->second.size();
+        for (size_t copy_idx = 0; copy_idx < copy_count; ++copy_idx) {
+            const core::EvaluatedLandmarkFrame *lf = it->second[copy_idx];
+            const bool is_mirrored = lf->is_mirrored_copy;
 
-        if (auto it = scaffold_map.find(feat.host_scaffold_node_id); it != scaffold_map.end()) {
-            const auto *host = it->second;
-            const glm::vec3 ext = host->evaluated_half_extents;
-            const glm::vec3 local_pos(
-                (feat.host_u - 0.5f) * 2.0f * ext.x,
-                (feat.host_v - 0.5f) * 2.0f * ext.y,
-                ext.z
+            const std::string id_str = (copy_idx == 0u)
+                ? ("feature_anchor_" + std::to_string(feat.id))
+                : ("feature_anchor_" + std::to_string(feat.id) + "_" + std::to_string(copy_idx));
+            active_feature_ids.insert(id_str);
+            const godot::String managed_id = godot::String::utf8(id_str.c_str());
+
+            auto *anchor = godot::Object::cast_to<godot::Node3D>(_find_managed_child(features_root, managed_id));
+            if (!anchor) {
+                anchor = memnew(godot::Node3D);
+                godot::String fname = feat.name.empty()
+                    ? (godot::String("Feature_") + godot::String::num_int64(feat.id))
+                    : godot::String::utf8(feat.name.c_str());
+                if (copy_idx == 1u && feat.symmetry == core::LayerSymmetryPolicy::SYM_BILATERAL) {
+                    fname += godot::String("_Mirror");
+                } else if (copy_idx > 0u) {
+                    fname += godot::String("_Copy") + godot::String::num_int64(static_cast<int64_t>(copy_idx));
+                }
+                fname += godot::String("_Anchor");
+                anchor->set_name(fname);
+                anchor->set_meta(META_MANAGED_ID, managed_id);
+                features_root->add_child(anchor);
+            }
+            _assign_scene_owner(p_owner_node, anchor);
+
+            glm::vec3 effective_offset = feat.local_offset_ntuv;
+            if (details_enabled) {
+                for (const auto &fo : feature_overrides) {
+                    if (fo.feature_id == feat.id && fo.target_mirrored_copy == is_mirrored) {
+                        effective_offset += fo.offset_delta_ntuv;
+                    }
+                }
+            }
+
+            const auto &wf = lf->world_frame;
+            const glm::vec3 world_pos = wf.offset_point(
+                effective_offset.x,
+                effective_offset.y,
+                effective_offset.z
             );
-            const glm::vec3 world_pos = glm::vec3(host->world_transform * glm::vec4(local_pos, 1.0f));
-            anchor->set_position(godot::Vector3(world_pos.x, world_pos.y, world_pos.z));
+
+            godot::Basis frame_basis;
+            frame_basis.set_column(0, godot::Vector3(wf.tangent_u.x, wf.tangent_u.y, wf.tangent_u.z));
+            frame_basis.set_column(1, godot::Vector3(wf.tangent_v.x, wf.tangent_v.y, wf.tangent_v.z));
+            frame_basis.set_column(2, godot::Vector3(wf.normal.x, wf.normal.y, wf.normal.z));
+            anchor->set_transform(godot::Transform3D(
+                frame_basis.orthonormalized(),
+                godot::Vector3(world_pos.x, world_pos.y, world_pos.z)
+            ));
         }
     }
     prune_orphaned_managed_children(features_root, active_feature_ids);

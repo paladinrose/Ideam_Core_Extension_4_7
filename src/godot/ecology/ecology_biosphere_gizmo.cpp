@@ -18,8 +18,11 @@ void EcologyBiosphereGizmo::build_draw_list(
     if (!node || node->get_biosphere_resource().is_null()) return;
 
     auto res = node->get_biosphere_resource();
-    const float w_m = static_cast<float>(std::max(1, res->get_grid_width())) * res->get_cell_size_meters();
-    const float h_m = static_cast<float>(std::max(1, res->get_grid_height())) * res->get_cell_size_meters();
+    auto profile = res->get_seed_profile();
+    if (profile.is_null()) return;
+
+    const float w_m = static_cast<float>(std::max(1, profile->get_grid_width())) * profile->get_cell_size_meters();
+    const float h_m = static_cast<float>(std::max(1, profile->get_grid_height())) * profile->get_cell_size_meters();
 
     r_out.add_wire_box(
         godot::Vector3(w_m * 0.5f, 0.25f, h_m * 0.5f),

@@ -158,15 +158,23 @@ void LoomisCharacter3DResource::_bind_methods() {
     ClassDB::bind_method(D_METHOD("commit_set_semantic_tag_set", "tag_set", "undo_redo"), &LoomisCharacter3DResource::commit_set_semantic_tag_set, DEFVAL(Ref<IdeamUndoRedo>()));
 
     ClassDB::bind_method(
-        D_METHOD("set_scaffold_override", "scaffold_node_id", "position_offset", "scale_multiplier"),
+        D_METHOD("set_scaffold_override", "scaffold_node_id", "offset_delta", "scale_multiplier", "rotation_delta_deg"),
         &LoomisCharacter3DResource::set_scaffold_override,
-        DEFVAL(Vector3(1.0f, 1.0f, 1.0f))
+        DEFVAL(Vector3(1.0f, 1.0f, 1.0f)),
+        DEFVAL(Vector3(0.0f, 0.0f, 0.0f))
     );
-    ClassDB::bind_method(D_METHOD("set_topology_override", "landmark_id", "offset"), &LoomisCharacter3DResource::set_topology_override);
     ClassDB::bind_method(
-        D_METHOD("set_feature_override", "feature_id", "offset", "scale_multiplier"),
+        D_METHOD("set_topology_override", "landmark_id", "normal_offset_delta", "crease_sharpness_override", "target_mirrored_copy"),
+        &LoomisCharacter3DResource::set_topology_override,
+        DEFVAL(static_cast<real_t>(-1.0)),
+        DEFVAL(false)
+    );
+    ClassDB::bind_method(
+        D_METHOD("set_feature_override", "feature_id", "offset_delta_ntuv", "scale_multiplier", "secondary_param_delta", "target_mirrored_copy"),
         &LoomisCharacter3DResource::set_feature_override,
-        DEFVAL(1.0)
+        DEFVAL(Vector3(1.0f, 1.0f, 1.0f)),
+        DEFVAL(static_cast<real_t>(0.0)),
+        DEFVAL(false)
     );
     ClassDB::bind_method(
         D_METHOD("add_detail_delta", "label", "scaffold_node_id", "u", "v", "local_delta_ntuv", "radius", "is_crease"),
@@ -494,34 +502,47 @@ void LoomisCharacter3DResource::commit_set_semantic_tag_set(const godot::Ref<Sem
 
 void LoomisCharacter3DResource::set_scaffold_override(
     int p_scaffold_node_id,
-    const godot::Vector3 &p_position_offset,
-    const godot::Vector3 &p_scale_multiplier
+    const godot::Vector3 &p_offset_delta,
+    const godot::Vector3 &p_scale_multiplier,
+    const godot::Vector3 &p_rotation_delta_deg
 ) {
     core::ScaffoldDetailOverride ov{};
-    ov.scaffold_node_id = static_cast<uint32_t>(std::max(0, p_scaffold_node_id));
-    ov.offset_delta  = gd3_to_glm(p_position_offset);
-    ov.scale_multiplier = gd3_to_glm(p_scale_multiplier);
+    ov.scaffold_node_id   = static_cast<uint32_t>(std::max(0, p_scaffold_node_id));
+    ov.offset_delta       = gd3_to_glm(p_offset_delta);
+    ov.rotation_delta_deg = gd3_to_glm(p_rotation_delta_deg);
+    ov.scale_multiplier   = gd3_to_glm(p_scale_multiplier);
     core_instance_.set_scaffold_override(ov);
     emit_changed();
 }
 
-void LoomisCharacter3DResource::set_topology_override(int p_landmark_id, const godot::Vector3 &p_offset) {
+void LoomisCharacter3DResource::set_topology_override(
+    int p_landmark_id,
+    real_t p_normal_offset_delta,
+    real_t p_crease_sharpness_override,
+    bool p_target_mirrored_copy
+) {
     core::TopologyDetailOverride ov{};
-    ov.landmark_id     = static_cast<uint32_t>(std::max(0, p_landmark_id));
-    ov.normal_offset_delta = gd3_to_glm(p_offset);
+    ov.landmark_id               = static_cast<uint32_t>(std::max(0, p_landmark_id));
+    ov.target_mirrored_copy      = p_target_mirrored_copy;
+    ov.normal_offset_delta       = static_cast<float>(p_normal_offset_delta);
+    ov.crease_sharpness_override = static_cast<float>(p_crease_sharpness_override);
     core_instance_.set_topology_override(ov);
     emit_changed();
 }
 
 void LoomisCharacter3DResource::set_feature_override(
     int p_feature_id,
-    const godot::Vector3 &p_offset,
-    real_t p_scale_multiplier
+    const godot::Vector3 &p_offset_delta_ntuv,
+    const godot::Vector3 &p_scale_multiplier,
+    real_t p_secondary_param_delta,
+    bool p_target_mirrored_copy
 ) {
     core::FeatureDetailOverride ov{};
-    ov.feature_id       = static_cast<uint32_t>(std::max(0, p_feature_id));
-    ov.offset_delta_ntuv = gd3_to_glm(p_offset);
-    ov.scale_multiplier = static_cast<float>(p_scale_multiplier);
+    ov.feature_id            = static_cast<uint32_t>(std::max(0, p_feature_id));
+    ov.target_mirrored_copy  = p_target_mirrored_copy;
+    ov.offset_delta_ntuv     = gd3_to_glm(p_offset_delta_ntuv);
+    ov.scale_multiplier      = gd3_to_glm(p_scale_multiplier);
+    ov.secondary_param_delta = static_cast<float>(p_secondary_param_delta);
     core_instance_.set_feature_override(ov);
     emit_changed();
 }
@@ -722,18 +743,21 @@ void LoomisCharacter3DResource::evaluate_deformed_buffers(
     const size_t n_verts = core_mesh_.vertex_count();
     r_positions.assign(n_verts, glm::vec3(0.0f));
     r_normals.assign(n_verts, glm::vec3(0.0f, 1.0f, 0.0f));
-    if (n_verts == 0u) return;
-
     if (r_active_masks) {
         r_active_masks->assign(n_verts, 0u);
-        core::ParametricCharacterMesh::evaluate_lod_visibility_masks(
-            std::span<const core::QuadLoopVertexPod>(core_mesh_.base_vertices()),
-            static_cast<uint32_t>(subdivision_lod_level_),
-            active_partition_mask_,
-            r_active_masks->data(),
-            n_verts
-        );
     }
+    if (n_verts == 0u) return;
+
+    core::ParametricCharacterMesh::evaluate_quad_loop_lod(
+        std::span<const core::QuadLoopVertexPod>(core_mesh_.base_vertices()),
+        std::span<const core::QuadFacePod>(core_mesh_.base_quads()),
+        static_cast<uint8_t>(std::clamp(subdivision_lod_level_, 0, 3)),
+        0ULL,
+        r_positions.data(),
+        r_normals.data(),
+        r_active_masks ? r_active_masks->data() : nullptr,
+        n_verts
+    );
 
     std::vector<float> weights(static_cast<size_t>(morph_weights_.size()), 0.0f);
     for (int64_t i = 0; i < morph_weights_.size(); ++i) {

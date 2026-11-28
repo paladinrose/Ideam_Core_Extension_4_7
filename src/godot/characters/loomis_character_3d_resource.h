@@ -148,14 +148,22 @@ public:
     // --- Cross-Layer Non-Destructive Detail Override API (Tool 4) ---
     void set_scaffold_override(
         int p_scaffold_node_id,
-        const godot::Vector3 &p_position_offset,
-        const godot::Vector3 &p_scale_multiplier = godot::Vector3(1.0f, 1.0f, 1.0f)
+        const godot::Vector3 &p_offset_delta,
+        const godot::Vector3 &p_scale_multiplier = godot::Vector3(1.0f, 1.0f, 1.0f),
+        const godot::Vector3 &p_rotation_delta_deg = godot::Vector3(0.0f, 0.0f, 0.0f)
     );
-    void set_topology_override(int p_landmark_id, const godot::Vector3 &p_offset);
+    void set_topology_override(
+        int p_landmark_id,
+        real_t p_normal_offset_delta,
+        real_t p_crease_sharpness_override = static_cast<real_t>(-1.0),
+        bool p_target_mirrored_copy = false
+    );
     void set_feature_override(
         int p_feature_id,
-        const godot::Vector3 &p_offset,
-        real_t p_scale_multiplier = static_cast<real_t>(1.0)
+        const godot::Vector3 &p_offset_delta_ntuv,
+        const godot::Vector3 &p_scale_multiplier = godot::Vector3(1.0f, 1.0f, 1.0f),
+        real_t p_secondary_param_delta = static_cast<real_t>(0.0),
+        bool p_target_mirrored_copy = false
     );
     int add_detail_delta(
         const godot::String &p_label,
