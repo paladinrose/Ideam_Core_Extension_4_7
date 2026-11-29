@@ -20,7 +20,8 @@ public:
     enum BlockType {
         BLOCK_BUFFER = 0,
         BLOCK_MANAGED = 1,
-        BLOCK_TRANSIENT = 2
+        BLOCK_TRANSIENT = 2,
+        BLOCK_FREE = 3
     };
 
 private:

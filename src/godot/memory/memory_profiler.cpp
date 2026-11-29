@@ -1,4 +1,6 @@
 #include "memory_profiler.h"
+#include "../tools/tool_registry.h"
+#include "../tools/domain/domain_tool_interface.h"
 
 #include <godot_cpp/core/class_db.hpp>
 #include <godot_cpp/classes/engine.hpp>
@@ -22,6 +24,9 @@ using ideam::core::BufferLayoutType;
 
 void MemoryProfiler::_bind_methods() {
     ClassDB::bind_method(D_METHOD("_on_save_pressed"), &MemoryProfiler::_on_save_pressed);
+    ClassDB::bind_method(D_METHOD("_on_compact_pressed"), &MemoryProfiler::_on_compact_pressed);
+    ClassDB::bind_method(D_METHOD("_on_help_pressed"), &MemoryProfiler::_on_help_pressed);
+    ClassDB::bind_method(D_METHOD("refresh_telemetry"), &MemoryProfiler::refresh_telemetry);
     
     ClassDB::bind_method(D_METHOD("_show_context_menu", "global_pos", "buffer_id"), &MemoryProfiler::_show_context_menu);
     ClassDB::bind_method(D_METHOD("_on_context_menu_id_pressed", "id"), &MemoryProfiler::_on_context_menu_id_pressed);
@@ -93,6 +98,45 @@ MemoryProfiler::MemoryProfiler() {
 
     theme_selector_ui->connect("theme_applied", Callable(this, "_on_theme_applied"));
     save_btn->connect("pressed", Callable(this, "_on_save_pressed"));
+
+    // Phase 4: Live Fragmentation CircularGauge + Telemetry Readout + Compact + Tutorials Help
+    domain_tool::stamp_ui_selector(this, "memory.profiler.root");
+    domain_tool::attach_help_topic(this, "MemoryProfiler");
+    domain_tool::stamp_ui_selector(control_bar, "memory.profiler.control_bar");
+
+    Control* spacer = memnew(Control);
+    spacer->set_h_size_flags(SIZE_EXPAND_FILL);
+    control_bar->add_child(spacer);
+
+    fragmentation_gauge = memnew(CircularGauge);
+    fragmentation_gauge->set_custom_minimum_size(Vector2(26.0f, 26.0f));
+    fragmentation_gauge->set_min_value(0.0f);
+    fragmentation_gauge->set_max_value(100.0f);
+    fragmentation_gauge->set_value_1(0.0f);
+    fragmentation_gauge->set_value_2(0.0f);
+    fragmentation_gauge->set_draw_head_tail_markers(false);
+    fragmentation_gauge->set_tooltip_text("Live Free-Block Fragmentation %");
+    domain_tool::stamp_ui_selector(fragmentation_gauge, "memory.profiler.fragmentation_gauge");
+    control_bar->add_child(fragmentation_gauge);
+
+    telemetry_summary_label = memnew(Label);
+    telemetry_summary_label->set_text("Frag: 0.0% | Rebases: 0 | Scale: 1.00x");
+    domain_tool::stamp_ui_selector(telemetry_summary_label, "memory.profiler.telemetry");
+    control_bar->add_child(telemetry_summary_label);
+
+    compact_btn = memnew(Button);
+    compact_btn->set_text("Compact");
+    compact_btn->set_tooltip_text("Run an incremental free-block compaction step (up to 1 MB) without a global rebase.");
+    compact_btn->connect("pressed", Callable(this, "_on_compact_pressed"));
+    domain_tool::stamp_ui_selector(compact_btn, "memory.profiler.compact_btn");
+    control_bar->add_child(compact_btn);
+
+    help_btn = memnew(Button);
+    help_btn->set_text("?");
+    help_btn->set_tooltip_text("Open IdeamTutorials guide for Memory Profiler & Sub-Allocator");
+    help_btn->connect("pressed", Callable(this, "_on_help_pressed"));
+    domain_tool::stamp_ui_selector(help_btn, "memory.profiler.help_btn");
+    control_bar->add_child(help_btn);
 
     // Confirmation dialog for delete operations
     delete_confirm_dialog = memnew(ConfirmationDialog);
@@ -1250,6 +1294,7 @@ void MemoryProfiler::_on_part_selection_inspection_requested(int p_part_index) {
 }
 
 void MemoryProfiler::_populate_ui() {
+    refresh_telemetry();
     memory_buffer_list->clear();
     managed_buffer_list->clear();
     memory_grant_list->clear();
@@ -1295,8 +1340,69 @@ void MemoryProfiler::_populate_ui() {
     }
 }
 
+void MemoryProfiler::refresh_telemetry() {
+    if (!telemetry_summary_label || !fragmentation_gauge) return;
+    if (active_resource.is_null()) {
+        telemetry_summary_label->set_text("No MemoryManagerResource loaded");
+        fragmentation_gauge->set_value_2(0.0f);
+        return;
+    }
+
+    if (active_resource->is_initialized()) {
+        Dictionary stats = active_resource->get_memory_budget_stats();
+        const float frag_pct = stats.has("fragmentation_pct") ? static_cast<float>(stats["fragmentation_pct"]) : 0.0f;
+        const int64_t rebases = stats.has("rebase_count") ? static_cast<int64_t>(stats["rebase_count"]) : 0;
+        const int64_t free_cnt = stats.has("free_block_count") ? static_cast<int64_t>(stats["free_block_count"]) : 0;
+        const float scale = stats.has("active_scale_factor") ? static_cast<float>(stats["active_scale_factor"]) : 1.0f;
+
+        telemetry_summary_label->set_text(
+            String("Frag: ") + String::num(frag_pct, 1) + "% | Rebases: " +
+            String::num_int64(rebases) + " | Free Gaps: " + String::num_int64(free_cnt) +
+            " | Scale: " + String::num(scale, 2) + "x"
+        );
+        fragmentation_gauge->set_value_1(0.0f);
+        fragmentation_gauge->set_value_2(frag_pct);
+        if (frag_pct >= 30.0f) {
+            fragmentation_gauge->set_custom_fill_color(Color(0.92f, 0.28f, 0.24f, 1.0f));
+        } else if (frag_pct >= 15.0f) {
+            fragmentation_gauge->set_custom_fill_color(Color(0.95f, 0.72f, 0.18f, 1.0f));
+        } else {
+            fragmentation_gauge->set_custom_fill_color(Color(0.20f, 0.78f, 0.48f, 1.0f));
+        }
+    } else {
+        const float headroom_pct = active_resource->get_headroom_ratio() * 100.0f;
+        const float scale = active_resource->get_memory_scale_factor();
+        telemetry_summary_label->set_text(
+            String("Offline Schema | Headroom: ") + String::num(headroom_pct, 0) +
+            "% | Scale: " + String::num(scale, 2) + "x"
+        );
+        fragmentation_gauge->set_value_1(0.0f);
+        fragmentation_gauge->set_value_2(0.0f);
+        fragmentation_gauge->set_custom_fill_color(Color(0.35f, 0.65f, 0.85f, 0.85f));
+    }
+}
+
+void MemoryProfiler::_on_compact_pressed() {
+    if (active_resource.is_null() || !active_resource->is_initialized()) return;
+    active_resource->compact_memory_step(1024 * 1024);
+    if (memory_ribbon) {
+        memory_ribbon->sync_with_resource(active_resource);
+    }
+    refresh_telemetry();
+}
+
+void MemoryProfiler::_on_help_pressed() {
+    Dictionary ctx;
+    if (active_resource.is_valid()) {
+        ctx["resource_path"] = active_resource->get_path();
+        ctx["initialized"] = active_resource->is_initialized();
+    }
+    ToolRegistry::get_singleton().dispatch_help_request("MemoryProfiler", "memory.profiler.control_bar", ctx);
+}
+
 void MemoryProfiler::_on_resource_changed() {
     _populate_ui();
+    refresh_telemetry();
 }
 
 void MemoryProfiler::open_resource(Ref<MemoryManagerResource> p_resource) {

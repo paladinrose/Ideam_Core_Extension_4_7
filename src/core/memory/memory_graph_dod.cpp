@@ -61,8 +61,21 @@ void MemoryGraphDOD::validate_grants() {
 
         MemoryGrantPOD& grant = active_grants[i];
 
-        // 1. Physical Validity Check (Memory Manager Level)
-        if (!grant.active || !grant.is_valid()) {
+        // 1. Physical Validity Check (Global Version + Targeted Per-Buffer Version)
+        // Enables zero-rebase Case A/B/C resizes and compact_step() to re-bake ONLY
+        // grants touching the moved/resized buffer, leaving all other nodes untouched.
+        bool buffer_version_stale = false;
+        if (grant.active && grant.is_valid()) {
+            for (uint32_t p = 0; p < grant.part_count; ++p) {
+                const MemoryBufferPOD* live_buf = manager->get_buffer(grant.parts[p].buffer_id);
+                if (!live_buf || live_buf->version != grant.parts[p].buffer_version_at_issue) {
+                    buffer_version_stale = true;
+                    break;
+                }
+            }
+        }
+
+        if (!grant.active || !grant.is_valid() || buffer_version_stale) {
             if (grant.active) {
                 manager->release_grant(grant);
             }

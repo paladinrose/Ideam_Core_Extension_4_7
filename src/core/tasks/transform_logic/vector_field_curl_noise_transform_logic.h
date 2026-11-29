@@ -18,6 +18,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <memory>
 #include <string_view>
 #include <type_traits>
 
@@ -142,36 +143,40 @@ struct alignas(64) VectorFieldCurlNoiseTransformLogic {
         }
         if (p_props.has("velocity_field_buffer_id")) {
             velocity_field_buffer_id = static_cast<uint32_t>(static_cast<int64_t>(p_props["velocity_field_buffer_id"]));
-        } else if (p_props.has("target_buffer_id") && velocity_field_buffer_id == INVALID_ID) {
-            velocity_field_buffer_id = static_cast<uint32_t>(static_cast<int64_t>(p_props["target_buffer_id"]));
-        } else if (p_props.has("grid_buffer_id") && velocity_field_buffer_id == INVALID_ID) {
-            velocity_field_buffer_id = static_cast<uint32_t>(static_cast<int64_t>(p_props["grid_buffer_id"]));
         }
-
-        if (p_props.has("grid_x")) grid_x = std::max<int32_t>(2, static_cast<int32_t>(p_props["grid_x"]));
-        if (p_props.has("grid_y")) grid_y = std::max<int32_t>(2, static_cast<int32_t>(p_props["grid_y"]));
-        if (p_props.has("grid_z")) grid_z = std::max<int32_t>(2, static_cast<int32_t>(p_props["grid_z"]));
-        if (p_props.has("cell_size")) cell_size = std::max(1e-4f, static_cast<float>(p_props["cell_size"]));
-        if (p_props.has("noise_frequency")) noise_frequency = std::max(1e-5f, static_cast<float>(p_props["noise_frequency"]));
-        if (p_props.has("curl_amplitude")) curl_amplitude = static_cast<float>(p_props["curl_amplitude"]);
-        if (p_props.has("time_offset")) time_offset = static_cast<float>(p_props["time_offset"]);
+        if (p_props.has("grid_x")) {
+            grid_x = std::clamp<int32_t>(static_cast<int32_t>(static_cast<int64_t>(p_props["grid_x"])), 2, 512);
+        }
+        if (p_props.has("grid_y")) {
+            grid_y = std::clamp<int32_t>(static_cast<int32_t>(static_cast<int64_t>(p_props["grid_y"])), 2, 512);
+        }
+        if (p_props.has("grid_z")) {
+            grid_z = std::clamp<int32_t>(static_cast<int32_t>(static_cast<int64_t>(p_props["grid_z"])), 2, 512);
+        }
+        if (p_props.has("cell_size")) {
+            cell_size = std::max(1e-4f, static_cast<float>(p_props["cell_size"]));
+        }
+        if (p_props.has("noise_frequency")) {
+            noise_frequency = static_cast<float>(p_props["noise_frequency"]);
+        }
+        if (p_props.has("curl_amplitude")) {
+            curl_amplitude = static_cast<float>(p_props["curl_amplitude"]);
+        }
+        if (p_props.has("time_offset")) {
+            time_offset = static_cast<float>(p_props["time_offset"]);
+        }
         if (p_props.has("use_input_potential_buffer")) {
             use_input_potential_buffer = static_cast<bool>(p_props["use_input_potential_buffer"]);
         }
     }
 
     template <typename T_View>
-    void configure_view(T_View& r_view, const TaskContextPOD& /*p_context*/, const GrantPartPOD* p_part) const noexcept {
-        const size_t stride = (p_part && p_part->element_stride > 0) ? p_part->element_stride : sizeof(T);
-        const int64_t nx = std::max<int32_t>(2, grid_x);
-        const int64_t ny = std::max<int32_t>(2, grid_y);
-        if constexpr (requires { r_view.strategy.stride_y; }) {
-            r_view.strategy.stride_y = nx * static_cast<int64_t>(stride);
-        }
-        if constexpr (requires { r_view.strategy.stride_z; }) {
-            r_view.strategy.stride_z = nx * ny * static_cast<int64_t>(stride);
-        }
-        if constexpr (requires { r_view.baked_offsets; } && KernelSize >= 6) {
+    inline void configure_view(T_View& r_view, const TaskContextPOD& p_context, const GrantPartPOD* p_part) const noexcept {
+        (void)p_context;
+        if constexpr (requires { r_view.baked_offsets; }) {
+            const size_t stride = (p_part && p_part->element_stride > 0) ? p_part->element_stride : sizeof(T);
+            const int32_t nx = std::max<int32_t>(2, grid_x);
+            const int32_t ny = std::max<int32_t>(2, grid_y);
             const intptr_t sx = static_cast<intptr_t>(stride);
             const intptr_t sy = static_cast<intptr_t>(nx) * sx;
             const intptr_t sz = static_cast<intptr_t>(ny) * sy;
@@ -207,19 +212,34 @@ struct alignas(64) VectorFieldCurlNoiseTransformLogic {
             const size_t total = static_cast<size_t>(nx) * static_cast<size_t>(ny) * static_cast<size_t>(nz);
 
             if (dst_part->capacity_bytes / sizeof(godot::Vector3) < total) return;
-            godot::Vector3* out_vel = reinterpret_cast<godot::Vector3*>(dst_part->raw_base_ptr);
+            godot::Vector3* IDEAM_RESTRICT out_vel = reinterpret_cast<godot::Vector3*>(dst_part->raw_base_ptr);
 
-            const godot::Vector3* psi_grid = (src_part && src_part->raw_base_ptr && src_part->capacity_bytes / sizeof(godot::Vector3) >= total)
-                ? reinterpret_cast<const godot::Vector3*>(src_part->raw_base_ptr)
-                : nullptr;
+            const godot::Vector3* IDEAM_RESTRICT psi_grid =
+                (src_part && src_part->raw_base_ptr && src_part->capacity_bytes / sizeof(godot::Vector3) >= total)
+                    ? reinterpret_cast<const godot::Vector3*>(src_part->raw_base_ptr)
+                    : nullptr;
 
-            auto sample_psi = [&](int32_t x, int32_t y, int32_t z) noexcept -> godot::Vector3 {
+            const float scale = curl_amplitude / (2.0f * cell_size);
+
+            if (psi_grid) {
+                const bool aligned = is_aligned_to<SIMD_ALIGNMENT>(out_vel) && is_aligned_to<SIMD_ALIGNMENT>(psi_grid);
+                if (aligned) {
+                    _execute_buffered_curl(
+                        std::assume_aligned<SIMD_ALIGNMENT>(out_vel),
+                        std::assume_aligned<SIMD_ALIGNMENT>(psi_grid),
+                        nx, ny, nz, scale
+                    );
+                } else {
+                    _execute_buffered_curl(out_vel, psi_grid, nx, ny, nz, scale);
+                }
+                return;
+            }
+
+            // Procedural trigonometric potential fallback
+            auto sample_procedural = [&](int32_t x, int32_t y, int32_t z) noexcept -> godot::Vector3 {
                 const int32_t cx = std::clamp(x, 0, nx - 1);
                 const int32_t cy = std::clamp(y, 0, ny - 1);
                 const int32_t cz = std::clamp(z, 0, nz - 1);
-                if (psi_grid) {
-                    return psi_grid[(static_cast<size_t>(cz) * ny + cy) * nx + cx];
-                }
                 return _eval_procedural_potential(
                     static_cast<float>(cx) * cell_size,
                     static_cast<float>(cy) * cell_size,
@@ -227,29 +247,21 @@ struct alignas(64) VectorFieldCurlNoiseTransformLogic {
                 );
             };
 
-            const float scale = curl_amplitude / (2.0f * cell_size);
-
             for (int32_t z = 0; z < nz; ++z) {
                 for (int32_t y = 0; y < ny; ++y) {
+                    godot::Vector3* IDEAM_RESTRICT out_row = out_vel + (static_cast<size_t>(z) * ny + y) * nx;
                     for (int32_t x = 0; x < nx; ++x) {
-                        const godot::Vector3 px1 = sample_psi(x + 1, y, z);
-                        const godot::Vector3 px0 = sample_psi(x - 1, y, z);
-                        const godot::Vector3 py1 = sample_psi(x, y + 1, z);
-                        const godot::Vector3 py0 = sample_psi(x, y - 1, z);
-                        const godot::Vector3 pz1 = sample_psi(x, y, z + 1);
-                        const godot::Vector3 pz0 = sample_psi(x, y, z - 1);
+                        const godot::Vector3 px1 = sample_procedural(x + 1, y, z);
+                        const godot::Vector3 px0 = sample_procedural(x - 1, y, z);
+                        const godot::Vector3 py1 = sample_procedural(x, y + 1, z);
+                        const godot::Vector3 py0 = sample_procedural(x, y - 1, z);
+                        const godot::Vector3 pz1 = sample_procedural(x, y, z + 1);
+                        const godot::Vector3 pz0 = sample_procedural(x, y, z - 1);
 
-                        const float dpsi_z_dy = py1.z - py0.z;
-                        const float dpsi_y_dz = pz1.y - pz0.y;
-                        const float dpsi_x_dz = pz1.x - pz0.x;
-                        const float dpsi_z_dx = px1.z - px0.z;
-                        const float dpsi_y_dx = px1.y - px0.y;
-                        const float dpsi_x_dy = py1.x - py0.x;
-
-                        out_vel[(static_cast<size_t>(z) * ny + y) * nx + x] = godot::Vector3(
-                            (dpsi_z_dy - dpsi_y_dz) * scale,
-                            (dpsi_x_dz - dpsi_z_dx) * scale,
-                            (dpsi_y_dx - dpsi_x_dy) * scale
+                        out_row[x] = godot::Vector3(
+                            ((py1.z - py0.z) - (pz1.y - pz0.y)) * scale,
+                            ((pz1.x - pz0.x) - (px1.z - px0.z)) * scale,
+                            ((px1.y - px0.y) - (py1.x - py0.x)) * scale
                         );
                     }
                 }
@@ -258,6 +270,92 @@ struct alignas(64) VectorFieldCurlNoiseTransformLogic {
     }
 
 private:
+    /**
+     * _execute_buffered_curl
+     * Splits interior voxels (zero clamping branches, contiguous IDEAM_RESTRICT row pointers
+     * for clean SIMD auto-vectorization) from boundary faces.
+     */
+    static inline void _execute_buffered_curl(
+        godot::Vector3* IDEAM_RESTRICT p_out_vel,
+        const godot::Vector3* IDEAM_RESTRICT p_psi_grid,
+        int32_t p_nx,
+        int32_t p_ny,
+        int32_t p_nz,
+        float p_scale
+    ) noexcept {
+        const size_t nx = static_cast<size_t>(p_nx);
+        const size_t ny = static_cast<size_t>(p_ny);
+        const size_t slice_stride = nx * ny;
+
+        // 1. Branch-free interior SIMD pass: x in [1, nx-2], y in [1, ny-2], z in [1, nz-2]
+        for (int32_t z = 1; z < p_nz - 1; ++z) {
+            const size_t z_off = static_cast<size_t>(z) * slice_stride;
+            for (int32_t y = 1; y < p_ny - 1; ++y) {
+                const size_t row_off = z_off + static_cast<size_t>(y) * nx;
+
+                godot::Vector3* IDEAM_RESTRICT       out_row = p_out_vel  + row_off;
+                const godot::Vector3* IDEAM_RESTRICT row_c   = p_psi_grid + row_off;
+                const godot::Vector3* IDEAM_RESTRICT row_yp  = p_psi_grid + row_off + nx;
+                const godot::Vector3* IDEAM_RESTRICT row_ym  = p_psi_grid + row_off - nx;
+                const godot::Vector3* IDEAM_RESTRICT row_zp  = p_psi_grid + row_off + slice_stride;
+                const godot::Vector3* IDEAM_RESTRICT row_zm  = p_psi_grid + row_off - slice_stride;
+
+                for (int32_t x = 1; x < p_nx - 1; ++x) {
+                    const float dpsi_z_dy = row_yp[x].z - row_ym[x].z;
+                    const float dpsi_y_dz = row_zp[x].y - row_zm[x].y;
+                    const float dpsi_x_dz = row_zp[x].x - row_zm[x].x;
+                    const float dpsi_z_dx = row_c[x + 1].z - row_c[x - 1].z;
+                    const float dpsi_y_dx = row_c[x + 1].y - row_c[x - 1].y;
+                    const float dpsi_x_dy = row_yp[x].x - row_ym[x].x;
+
+                    out_row[x] = godot::Vector3(
+                        (dpsi_z_dy - dpsi_y_dz) * p_scale,
+                        (dpsi_x_dz - dpsi_z_dx) * p_scale,
+                        (dpsi_y_dx - dpsi_x_dy) * p_scale
+                    );
+                }
+            }
+        }
+
+        // 2. Clamped boundary pass (faces, edges, and corners)
+        auto sample_clamped = [&](int32_t x, int32_t y, int32_t z) noexcept -> godot::Vector3 {
+            const int32_t cx = std::clamp(x, 0, p_nx - 1);
+            const int32_t cy = std::clamp(y, 0, p_ny - 1);
+            const int32_t cz = std::clamp(z, 0, p_nz - 1);
+            return p_psi_grid[(static_cast<size_t>(cz) * ny + static_cast<size_t>(cy)) * nx + static_cast<size_t>(cx)];
+        };
+
+        auto eval_boundary = [&](int32_t x, int32_t y, int32_t z) noexcept {
+            const godot::Vector3 px1 = sample_clamped(x + 1, y, z);
+            const godot::Vector3 px0 = sample_clamped(x - 1, y, z);
+            const godot::Vector3 py1 = sample_clamped(x, y + 1, z);
+            const godot::Vector3 py0 = sample_clamped(x, y - 1, z);
+            const godot::Vector3 pz1 = sample_clamped(x, y, z + 1);
+            const godot::Vector3 pz0 = sample_clamped(x, y, z - 1);
+
+            p_out_vel[(static_cast<size_t>(z) * ny + static_cast<size_t>(y)) * nx + static_cast<size_t>(x)] = godot::Vector3(
+                ((py1.z - py0.z) - (pz1.y - pz0.y)) * p_scale,
+                ((pz1.x - pz0.x) - (px1.z - px0.z)) * p_scale,
+                ((px1.y - px0.y) - (py1.x - py0.x)) * p_scale
+            );
+        };
+
+        for (int32_t z = 0; z < p_nz; ++z) {
+            const bool z_edge = (z == 0 || z == p_nz - 1);
+            for (int32_t y = 0; y < p_ny; ++y) {
+                const bool y_edge = (y == 0 || y == p_ny - 1);
+                if (z_edge || y_edge) {
+                    for (int32_t x = 0; x < p_nx; ++x) {
+                        eval_boundary(x, y, z);
+                    }
+                } else {
+                    eval_boundary(0, y, z);
+                    eval_boundary(p_nx - 1, y, z);
+                }
+            }
+        }
+    }
+
     inline godot::Vector3 _eval_procedural_potential(float p_x, float p_y, float p_z) const noexcept {
         const float fx = p_x * noise_frequency + time_offset;
         const float fy = p_y * noise_frequency + time_offset * 0.73f;

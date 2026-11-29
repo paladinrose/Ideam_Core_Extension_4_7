@@ -24,6 +24,7 @@
 #include "memory_buffer_selection_view.h"
 
 #include "../controls/theme_selector.h"
+#include "../controls/circular_gauge.h"
 #include "../utilities/ideam_undo_redo.h"
 #include "../../core/memory/memory_buffer_pod.h"
 
@@ -48,6 +49,10 @@ private:
     godot::HBoxContainer* control_bar = nullptr;
     ThemeSelector* theme_selector_ui = nullptr;
     godot::Button* save_btn = nullptr;
+    CircularGauge* fragmentation_gauge = nullptr;
+    godot::Label* telemetry_summary_label = nullptr;
+    godot::Button* compact_btn = nullptr;
+    godot::Button* help_btn = nullptr;
     
     // Row 2: Ribbon
     MemoryRibbon* memory_ribbon = nullptr;
@@ -143,6 +148,9 @@ public:
 
     // Signal & Event Handlers
     void _on_save_pressed();
+    void _on_compact_pressed();
+    void _on_help_pressed();
+    void refresh_telemetry();
     void _show_context_menu(const godot::Vector2& p_global_pos, int p_buffer_id);
     void _on_context_menu_id_pressed(int p_id);
 

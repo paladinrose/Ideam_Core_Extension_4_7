@@ -2,11 +2,80 @@
 
 #include <cstdint>
 #include <cstddef>
+#include <memory>
 #include <type_traits>
+
+// --- Portable Pointer-Aliasing & Inlining Qualifiers ---
+// MemoryGrantPOD guarantees disjoint write ranges; IDEAM_RESTRICT communicates
+// non-aliasing to the compiler to eliminate runtime alias-check branches in hot loops.
+#ifndef IDEAM_RESTRICT
+    #if defined(_MSC_VER)
+        #define IDEAM_RESTRICT __restrict
+    #elif defined(__GNUC__) || defined(__clang__)
+        #define IDEAM_RESTRICT __restrict__
+    #else
+        #define IDEAM_RESTRICT
+    #endif
+#endif
 
 namespace ideam::core {
 
 static constexpr uint32_t INVALID_ID = 0xFFFFFFFF;
+static constexpr size_t SIMD_ALIGNMENT = 64; // 64-byte cache-line / AVX-512 alignment boundary
+
+/**
+ * is_aligned_to
+ * Runtime alignment check for safely gating std::assume_aligned<N> outside hot loops.
+ */
+template <size_t Alignment, typename T>
+[[nodiscard]] inline bool is_aligned_to(const T* p_ptr) noexcept {
+    static_assert((Alignment & (Alignment - 1)) == 0, "Alignment must be a power of two!");
+    return p_ptr != nullptr && (reinterpret_cast<uintptr_t>(p_ptr) & (Alignment - 1)) == 0;
+}
+
+/**
+ * MemoryScalingTier
+ * Classifies how a buffer responds to adaptive memory-budget scaling (e.g., VR mode
+ * or dynamic quality tiers) without mutating MemoryBufferPOD's cache-line layout.
+ */
+enum class MemoryScalingTier : uint8_t {
+    FIXED_CRITICAL      = 0, // Never scaled (system ring, player rig, essential state)
+    SCALABLE_LINEAR     = 1, // Scales byte footprint linearly with scale factor (particles, crowds)
+    SCALABLE_SQUARE     = 2, // Scales 2D/grid buffers proportionally to scale factor^2 (fields, maps)
+    TRANSIENT_EVICTABLE = 3  // Aggressive shrink down to min_bytes under memory pressure
+};
+
+/**
+ * BufferScalingPolicy
+ * Parallel DOD side-table entry controlling smart budget scaling per buffer.
+ */
+struct BufferScalingPolicy {
+    MemoryScalingTier tier = MemoryScalingTier::FIXED_CRITICAL;
+    uint8_t priority = 128;              // 0 = highest retention priority, 255 = trim first
+    uint16_t reserved = 0;
+    uint32_t element_granularity_bytes = 64; // Resize targets snap to multiples of this value
+    size_t baseline_bytes = 0;           // Reference footprint at 1.0x scale
+    size_t min_bytes = 0;                // Hard floor so simulation invariants never break
+    size_t max_bytes = 0;                // Optional ceiling when scaling up (0 = unbounded)
+};
+
+/**
+ * MemoryBudgetStats
+ * Lightweight snapshot of sub-allocator fragmentation, headroom, and adaptive scaling state.
+ * Consumed by both Godot-side VR/budget controllers and Phase 4 editor telemetry (MemoryRibbon/Profiler).
+ */
+struct MemoryBudgetStats {
+    size_t master_capacity = 0;
+    size_t master_used = 0;
+    size_t total_free_bytes = 0;
+    size_t largest_free_block = 0;
+    uint32_t free_block_count = 0;
+    uint32_t active_buffer_count = 0;
+    uint64_t rebase_count = 0;
+    float fragmentation_ratio = 0.0f;    // total_free_bytes / master_capacity
+    float active_scale_factor = 1.0f;
+    float headroom_ratio = 0.20f;
+};
 
 
 enum class DataType : uint64_t {
@@ -123,7 +192,7 @@ struct MemoryUtilities {
             case DataType::FLOAT64:  return 8;
             case DataType::VECTOR2I:
             case DataType::VECTOR2:  return 8;
-            case DataType::VECTOR3I: 
+            case DataType::VECTOR3I:
             case DataType::VECTOR3:  return (p_mode == BufferAlignmentMode::STD140) ? 16 : 12; 
             case DataType::VECTOR4: 
             case DataType::VECTOR4I: 
@@ -163,7 +232,7 @@ struct MemoryUtilities {
             case DataType::VECTOR4: 
             case DataType::VECTOR4I: 
             case DataType::COLOR:    return 16;
-            case DataType::VECTOR3D: 
+            case DataType::VECTOR3D: return 32;
             case DataType::VECTOR4D: return 32;
             default: return 4;
         }

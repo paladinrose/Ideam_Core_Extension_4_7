@@ -1,5 +1,8 @@
 #include "ideam_tasks_plugin.h"
 #include "task_graph_inspector.h"
+#include "task_graph_edit.h"
+#include "task_graph_resource.h"
+#include "../tools/tool_registry.h"
 #include "../../core/tasks/registration/ideam_task_registry.h"
 
 #include <godot_cpp/classes/editor_interface.hpp>
@@ -67,6 +70,67 @@ void IdeamTasksPlugin::_enter_tree() {
     }
 
     _check_manifest_and_setup();
+
+    // 5. Tools & Tutorials Ecosystem Registration (Phase 4)
+    auto &reg = ToolRegistry::get_singleton();
+    const StringName ws_id("TaskGraphEditor");
+
+    reg.register_control({
+        ws_id,
+        "TaskGraphResource",
+        "Tasks",
+        "Task Graph Editor",
+        UPDATE_ON_COMMIT,
+        [](const Ref<Resource> &p_asset, const Ref<ToolContext> &p_ctx) -> Control * {
+            (void)p_ctx;
+            auto *edit = memnew(TaskGraphEdit);
+            Ref<TaskGraphResource> tgr = p_asset;
+            if (tgr.is_valid()) edit->load_blueprint(tgr);
+            return edit;
+        },
+        [](Control *p_ctrl, const Ref<Resource> &p_asset, const Ref<ToolContext> &p_ctx) {
+            (void)p_ctx;
+            if (auto *edit = Object::cast_to<TaskGraphEdit>(p_ctrl)) {
+                Ref<TaskGraphResource> tgr = p_asset;
+                if (tgr.is_valid()) edit->load_blueprint(tgr);
+            }
+        },
+        PackedStringArray({"tasks", "dod", "graph", "worker_thread_pool", "lints", "simd"}),
+        StringName("TaskGraphEditor"),
+        PackedStringArray({"ideam_task_graph_basics"})
+    });
+
+    auto add_desc = [&](const char *p_id, ToolTier p_tier, const char *p_name, const char *p_desc,
+                        std::initializer_list<const char *> p_classes, std::initializer_list<const char *> p_tags) {
+        Ref<ToolDescriptor> d;
+        d.instantiate();
+        d->set_tool_id(StringName(p_id));
+        d->set_tier(p_tier);
+        d->set_plugin_id("IdeamTasks");
+        d->set_display_name(p_name);
+        d->set_description(p_desc);
+        PackedStringArray cls;
+        for (const char *c : p_classes) cls.append(c);
+        d->set_handled_classes(cls);
+        PackedStringArray tgs;
+        for (const char *t : p_tags) tgs.append(t);
+        d->set_semantic_tags(tgs);
+        d->set_help_topic_id(StringName(p_id));
+        reg.register_tool_descriptor(d);
+    };
+
+    add_desc(
+        "TaskGraphEditor", TOOL_TIER_BRIDGE, "DOD Task Graph Editor",
+        "Visual execution-wave editor with static performance lints (Main-Thread Bottleneck, Underutilized Cores, SIMD Mismatch) and WorkerThreadPool wave dispatch.",
+        {"TaskGraphResource", "TaskResource"},
+        {"tasks", "dod", "waves", "worker_thread_pool", "lints", "simd"}
+    );
+    add_desc(
+        "TaskGraphHost", TOOL_TIER_DOMAIN, "Task Graph Host",
+        "Runtime Godot Node executing compiled TaskGraphDOD waves with WorkerThreadPool dispatch, intra-task range slicing, and live per-wave CPU/GPU telemetry.",
+        {"TaskGraphHost"},
+        {"tasks", "runtime", "telemetry", "worker_thread_pool"}
+    );
 }
 
 void IdeamTasksPlugin::_exit_tree() {
@@ -90,6 +154,10 @@ void IdeamTasksPlugin::_exit_tree() {
     if (manifest_valid && task_inspector.is_valid()) {
         remove_inspector_plugin(task_inspector);
     }
+
+    auto &reg = ToolRegistry::get_singleton();
+    reg.unregister_workspace_controls("TaskGraphEditor");
+    reg.unregister_plugin_tools("IdeamTasks");
 
     // Handshake: Remove plugin from active roster
     set_plugin_active("IdeamTasks", false);

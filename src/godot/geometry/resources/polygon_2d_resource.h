@@ -126,6 +126,24 @@ public:
         const godot::PackedVector2Array &p_convex_clip
     ) const;
 
+    // --- 2D Boolean CSG Operations (Combine / Subtract / Intersect / Non-Intersection) ---
+    [[nodiscard]] godot::TypedArray<godot::PackedVector2Array> boolean_combine(
+        const godot::PackedVector2Array &p_other
+    ) const;
+    [[nodiscard]] godot::TypedArray<godot::PackedVector2Array> boolean_subtract(
+        const godot::PackedVector2Array &p_other
+    ) const;
+    [[nodiscard]] godot::TypedArray<godot::PackedVector2Array> boolean_intersect(
+        const godot::PackedVector2Array &p_other
+    ) const;
+    [[nodiscard]] godot::TypedArray<godot::PackedVector2Array> boolean_exclude(
+        const godot::PackedVector2Array &p_other
+    ) const;
+    [[nodiscard]] godot::TypedArray<godot::PackedVector2Array> boolean_operation(
+        GeometryCSGOperation2D p_op,
+        const godot::PackedVector2Array &p_other
+    ) const;
+
     // --- Parametric Polygon Shape Generators ---
     void create_rectangle(const godot::Vector2 &p_center, const godot::Vector2 &p_size);
     void create_regular_polygon(

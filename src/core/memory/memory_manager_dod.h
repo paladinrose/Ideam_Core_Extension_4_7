@@ -17,6 +17,16 @@
 namespace ideam::core {
 
 /**
+ * FreeBlock
+ * Represents a contiguous reclaimed slice inside the Master Block.
+ * Kept sorted by offset and coalesced on every free/shrink so L1 scans run in nanoseconds.
+ */
+struct FreeBlock {
+    size_t offset = 0; // Byte offset from master_block_ptr
+    size_t size   = 0; // Byte length of the free slice
+};
+
+/**
  * GpuSyncCommand
  * Internal POD for the System Command Ring.
  */
@@ -33,8 +43,8 @@ concept IsMemoryGrant = std::is_same_v<T, MemoryGrantPOD> || std::is_same_v<T, M
 /**
  * MemoryManagerDOD
  * Centralized authority for POD memory and GPU synchronization.
- * Manages a single contiguous block (The Master Block) and provides
- * safe, versioned access to slices (MemoryBufferPOD).
+ * Manages a single contiguous block (The Master Block) with a Free-Block Sub-Allocator
+ * and provides safe, versioned access to slices (MemoryBufferPOD).
  */
 class MemoryManagerDOD {
 private:
@@ -42,6 +52,12 @@ private:
     uint8_t* master_block_ptr = nullptr;
     size_t master_capacity = 0;
     size_t master_used = 0;
+
+    // --- Free-Block Sub-Allocator ---
+    std::vector<FreeBlock> free_blocks; // Strictly sorted by offset; coalesced on every free
+    uint64_t rebase_count = 0;
+    float active_scale_factor = 1.0f;
+    float headroom_ratio = 0.20f;       // Default 20% slack headroom for O(1) localized relocations
 
     // --- Transient Arena (Workspace Memory) ---
     uint8_t* transient_block_ptr = nullptr;
@@ -60,6 +76,7 @@ private:
     std::vector<MemoryBufferPOD> buffers;
     std::vector<godot::RID> buffer_gpu_rids;
     std::vector<uint8_t> buffer_dirty_flags; // Bit 0: CPU Dirty, Bit 1: GPU Dirty
+    std::vector<BufferScalingPolicy> buffer_scaling_policies; // Parallel smart-scaling metadata
 
     // Sparse Array Map: O(1) Cache-Friendly lookups. Index == buffer_id, Value == internal vector index.
     std::vector<uint32_t> id_to_index;
@@ -83,12 +100,19 @@ private:
     
     // --- Thread Safety ---
     // C++17 Read-Write Lock to allow extreme parallel read throughput on worker threads.
-    std::shared_mutex manager_rw_lock;
+    mutable std::shared_mutex manager_rw_lock;
     // Fine-grained spinlock specifically for the GPU synchronization ring buffer.
     std::mutex command_ring_mutex;
 
     // Internal Helpers
     void _rebase_master_block_unlocked(size_t p_new_capacity);
+    void _reallocate_master_block_exact_unlocked(size_t p_new_capacity);
+    void _insert_free_block_unlocked(size_t p_offset, size_t p_size);
+    bool _try_allocate_from_free_blocks_unlocked(size_t p_size_bytes, uint32_t p_alignment, size_t& r_out_offset);
+    bool _try_allocate_slice_no_rebase_unlocked(size_t p_size_bytes, uint32_t p_alignment, size_t& r_out_offset);
+    bool _free_buffer_unlocked(uint32_t p_id);
+    bool _resize_buffer_unlocked(uint32_t p_id, size_t p_new_size_bytes);
+    size_t _compact_step_unlocked(size_t p_max_bytes_budget);
     void _update_buffer_pointers();
     void _sync_buffer_to_vram(uint32_t p_index);
     void _initialize_system_buffers();
@@ -123,10 +147,57 @@ public:
     // --- Buffer Lifecycle ---
     uint32_t create_buffer(BufferLayoutType p_layout, size_t p_size_bytes, uint32_t p_alignment = 64);
     uint32_t create_shadowed_buffer(BufferLayoutType p_layout, size_t p_size_bytes, int64_t p_max_elements, SelectionMode p_selection_mode);
+    bool free_buffer(uint32_t p_id);
+    bool resize_buffer(uint32_t p_id, size_t p_new_size_bytes);
     void configure_buffer_columns(uint32_t p_id, const std::vector<ColumnMetadata>& p_columns);
     void configure_tiled_soa(uint32_t p_id, uint32_t p_elements_per_tile);
     void configure_paged(uint32_t p_id, uint32_t p_page_size_bytes);
     bool expand_paged_buffer(uint32_t p_id, size_t p_new_size_bytes);
+
+    // --- Incremental Compaction & Adaptive Memory-Budget Scaling ---
+    /**
+     * compact_step
+     * Slides 1+ movable buffers toward lower offsets up to p_max_bytes_budget per frame
+     * using std::memmove, updating only moved buffers' version counters (no global rebase).
+     * @return Total bytes moved during this step.
+     */
+    size_t compact_step(size_t p_max_bytes_budget);
+
+    /**
+     * shrink_master_block_to_fit
+     * Compacts live buffers toward offset 0 and reallocates the Master Block down to
+     * master_used * (1 + headroom_ratio), returning freed physical RAM to the OS/VR runtime.
+     */
+    bool shrink_master_block_to_fit(float p_headroom_ratio = -1.0f);
+
+    void set_headroom_ratio(float p_ratio) noexcept {
+        headroom_ratio = (p_ratio < 0.0f) ? 0.0f : (p_ratio > 1.0f ? 1.0f : p_ratio);
+    }
+    [[nodiscard]] float get_headroom_ratio() const noexcept { return headroom_ratio; }
+    [[nodiscard]] float get_active_scale_factor() const noexcept { return active_scale_factor; }
+
+    void configure_buffer_scaling(uint32_t p_id, const BufferScalingPolicy& p_policy);
+    [[nodiscard]] BufferScalingPolicy get_buffer_scaling(uint32_t p_id) const;
+
+    /**
+     * apply_memory_scale
+     * Scales all non-FIXED_CRITICAL buffers relative to their baseline_bytes using
+     * resize_buffer() (zero-memcpy Case A shrinks when scaling down for VR/low-RAM modes).
+     * Optionally compacts and shrinks the Master Block to return RAM to the OS.
+     */
+    uint32_t apply_memory_scale(float p_scale_factor, bool p_shrink_master_block = false);
+
+    /**
+     * apply_memory_budget_bytes
+     * Solves for the scale factor that fits all buffers within p_target_master_bytes
+     * (respecting FIXED_CRITICAL floors and min_bytes) and applies it.
+     */
+    uint32_t apply_memory_budget_bytes(size_t p_target_master_bytes, bool p_shrink_master_block = true);
+
+    // --- Sub-Allocator Telemetry (Feeds Phase 4 MemoryRibbon / MemoryProfiler & VR Watchdogs) ---
+    [[nodiscard]] std::vector<FreeBlock> get_free_blocks() const;
+    [[nodiscard]] MemoryBudgetStats get_budget_stats() const;
+    [[nodiscard]] uint64_t get_rebase_count() const noexcept { return rebase_count; }
 
     // --- Transient Allocator ---
     /**

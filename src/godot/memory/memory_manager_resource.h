@@ -33,7 +33,9 @@ private:
     godot::TypedArray<MemoryGrantResource> active_emulated_grants;
 
     ScalabilityStrategy scaling_strategy = STRATEGY_FIXED;
-    int transient_capacity_mb = 16; 
+    int transient_capacity_mb = 16;
+    float headroom_ratio = 0.20f;      // Default 20% slack headroom for zero-rebase localized relocations
+    float memory_scale_factor = 1.0f;  // Runtime adaptive memory scale (e.g., 0.5 for VR, 1.0 Desktop)
 
     std::shared_ptr<core::MemoryManagerDOD> backend_manager;
 
@@ -106,6 +108,19 @@ public:
 
     void set_transient_capacity_mb(int p_mb);
     int get_transient_capacity_mb() const;
+
+    // --- Adaptive Memory-Budget Scaling & Sub-Allocator Controls (Phase 3) ---
+    void set_headroom_ratio(float p_ratio);
+    float get_headroom_ratio() const;
+
+    void set_memory_scale_factor(float p_scale);
+    float get_memory_scale_factor() const;
+
+    int apply_memory_scale(float p_scale, bool p_shrink_master_block = false);
+    int apply_memory_budget_mb(float p_target_mb, bool p_shrink_master_block = true);
+    int compact_memory_step(int p_max_bytes_budget);
+    bool shrink_master_block_to_fit();
+    godot::Dictionary get_memory_budget_stats() const;
 
     void clear_consumer_buffers(const godot::StringName& p_consumer);
     void register_consumer_buffers(const godot::StringName& p_consumer, const godot::TypedArray<ManagedBufferResource>& p_buffers);

@@ -1,7 +1,11 @@
 #include "task_graph_dod.h"
+#include <godot_cpp/classes/worker_thread_pool.hpp>
 #include <godot_cpp/variant/utility_functions.hpp>
-#include <cstring>
+#include <algorithm>
 #include <array>
+#include <cstring>
+#include <chrono>
+#include <thread>
 
 namespace ideam::core {
 
@@ -96,7 +100,74 @@ MemoryGrantPOD* TaskGraphDOD::get_grant_mutable(NodeID p_id) {
     return nullptr;
 }
 
-void TaskGraphDOD::execute_graph_dod(double p_delta) {
+size_t TaskGraphDOD::get_max_wave_transient_requirement() const noexcept {
+    size_t total = 0;
+    for (uint32_t req : transient_bytes_meta) {
+        if (req > 0) {
+            total += (static_cast<size_t>(req) + 63u) & ~size_t(63u);
+        }
+    }
+    return total;
+}
+
+void TaskGraphDOD::dispatch_wave_element(int32_t p_element_index) {
+    if (p_element_index < 0) return;
+
+    if (wave_dispatch_state.mode == WaveDispatchState::Mode::WAVE_NODES) {
+        const size_t idx = static_cast<size_t>(p_element_index);
+        if (idx >= wave_cpu_indices.size()) return;
+
+        const uint32_t wave_slot = wave_cpu_indices[idx];
+        const NodeID id = wave_dispatch_state.wave_nodes[wave_slot];
+
+        MemoryGrantPOD* grant = get_grant_mutable(id);
+        if (!grant) return;
+
+        TaskCPUMetadata& meta = cpu_metadata[id];
+        if (!meta.native_interface) return;
+
+        TaskContextPOD ctx{
+            wave_dispatch_state.delta,
+            grant,
+            manager,
+            &tier1_meta[id],
+            &tier2_meta[wave_slot],
+            wave_dispatch_state.workspaces[wave_slot],
+            wave_transient_slices[wave_slot]
+        };
+        meta.native_interface->execute(ctx);
+    } else {
+        const NodeID id = wave_dispatch_state.range_node_id;
+        const uint32_t wave_slot = wave_dispatch_state.range_wave_slot;
+
+        MemoryGrantPOD* grant = get_grant_mutable(id);
+        if (!grant) return;
+
+        TaskCPUMetadata& meta = cpu_metadata[id];
+        if (!meta.native_interface) return;
+
+        const int64_t start = static_cast<int64_t>(p_element_index) * wave_dispatch_state.range_chunk_size;
+        if (start >= wave_dispatch_state.range_total_elements) return;
+
+        const int64_t count = std::min<int64_t>(
+            wave_dispatch_state.range_chunk_size,
+            wave_dispatch_state.range_total_elements - start
+        );
+
+        TaskContextPOD ctx{
+            wave_dispatch_state.delta,
+            grant,
+            manager,
+            &tier1_meta[id],
+            &tier2_meta[wave_slot],
+            wave_dispatch_state.workspaces[wave_slot],
+            wave_transient_slices[wave_slot]
+        };
+        meta.native_interface->execute_range(ctx, start, count);
+    }
+}
+
+void TaskGraphDOD::execute_graph_dod(double p_delta, TransientSlice* p_parent_slice) {
     if (!manager) {
         godot::UtilityFunctions::printerr("[DOD Error] execute_graph_dod aborted: Manager is null.");
         return;
@@ -113,7 +184,10 @@ void TaskGraphDOD::execute_graph_dod(double p_delta) {
         dirty_flags &= ~RESOURCES;
     }
 
-    manager->flush_gpu_updates();
+    // Only top-level graph execution flushes GPU updates; nested SubGraphTasks run inside a parent wave.
+    if (!p_parent_slice) {
+        manager->flush_gpu_updates();
+    }
 
     MemoryGrantPOD global_grant;
     std::array<GrantPartPOD, 4> reqs = {{
@@ -152,16 +226,18 @@ void TaskGraphDOD::execute_graph_dod(double p_delta) {
     size_t t1_chunk = t1_cap / (build_nodes.size() > 0 ? build_nodes.size() : 1);
     
     tier1_meta.resize(build_nodes.size());
-    for(size_t i = 0; i < build_nodes.size(); ++i) {
+    for (size_t i = 0; i < build_nodes.size(); ++i) {
         tier1_meta[i].arena_ptr = tier1_arena + (i * t1_chunk);
         tier1_meta[i].capacity = static_cast<uint32_t>(t1_chunk);
         tier1_meta[i].reset();
     }
 
+    const auto tick_start_tp = std::chrono::steady_clock::now();
+    last_wave_telemetry.clear();
+    last_tick_telemetry = GraphTickTelemetryPOD{};
+
     const MemoryBufferPOD* m_buf = manager->get_buffer(wave_meta_id);
     uint32_t wave_count = (m_buf) ? static_cast<uint32_t>(m_buf->capacity_bytes / sizeof(WaveInfo)) : 0;
-
-    std::vector<NodeID> current_wave_nodes;
 
     for (uint32_t w = 0; w < wave_count; ++w) {
         WaveInfo wave = m_view[w];
@@ -177,29 +253,47 @@ void TaskGraphDOD::execute_graph_dod(double p_delta) {
             current_wave_nodes[i] = n_view[wave.offset + i];
         }
 
-        // --- Transient Allocation Pass ---
-        manager->reset_transient();
-        std::vector<void*> wave_workspaces(wave.count, nullptr);
+        // --- Transient Allocation Pass (Single-Threaded Pre-Wave) ---
+        // Top-level graphs own and reset the global transient arena per wave.
+        // Nested SubGraphTasks carve strictly from their isolated TransientSlice and NEVER
+        // call manager->reset_transient(), preventing races with concurrent sibling wave nodes.
+        if (p_parent_slice) {
+            p_parent_slice->reset();
+        } else {
+            manager->reset_transient();
+        }
+
+        wave_workspaces.assign(wave.count, nullptr);
+        wave_transient_slices.assign(wave.count, TransientSlice{});
 
         for (uint32_t i = 0; i < wave.count; ++i) {
             NodeID id = current_wave_nodes[i];
-            size_t base_req = transient_bytes_meta[id];
-            
-            if (base_req > 0) {
-                size_t final_req = base_req;
-                MemoryGrantPOD* grant = get_grant_mutable(id);
-                
-                // Query Native CPU and Query Culler tasks for dynamic, selection-scaled requirements
-                if ((task_types[id] == TaskTypeDOD::NATIVE_CPU || task_types[id] == TaskTypeDOD::QUERY_CULLER) &&
-                    cpu_metadata[id].native_interface && grant) {
-                    TaskContextPOD query_ctx{ p_delta, grant, manager, nullptr, nullptr, nullptr };
-                    size_t dynamic_req = cpu_metadata[id].native_interface->get_transient_requirement(query_ctx);
-                    if (dynamic_req > 0) {
-                        final_req = dynamic_req;
-                    }
-                }
+            size_t final_req = transient_bytes_meta[id];
+            MemoryGrantPOD* grant = get_grant_mutable(id);
 
-                wave_workspaces[i] = manager->allocate_transient(final_req, 64);
+            // Query Native CPU and Query Culler tasks for dynamic, selection-scaled or subgraph requirements
+            if ((task_types[id] == TaskTypeDOD::NATIVE_CPU || task_types[id] == TaskTypeDOD::QUERY_CULLER) &&
+                cpu_metadata[id].native_interface && grant) {
+                TaskContextPOD query_ctx{ p_delta, grant, manager, nullptr, nullptr, nullptr };
+                size_t dynamic_req = cpu_metadata[id].native_interface->get_transient_requirement(query_ctx);
+                if (dynamic_req > final_req) {
+                    final_req = dynamic_req;
+                }
+            }
+
+            if (final_req > 0) {
+                void* mem = nullptr;
+                if (p_parent_slice && p_parent_slice->is_valid()) {
+                    mem = p_parent_slice->allocate(final_req, 64);
+                }
+                if (!mem) {
+                    // Fallback to lock-free atomic bump allocator if slice was undersized or top-level
+                    mem = manager->allocate_transient(final_req, 64);
+                }
+                wave_workspaces[i] = mem;
+                if (mem) {
+                    wave_transient_slices[i] = TransientSlice{ static_cast<uint8_t*>(mem), final_req, 0 };
+                }
             }
         }
 
@@ -209,21 +303,33 @@ void TaskGraphDOD::execute_graph_dod(double p_delta) {
         size_t t2_chunk = (t2_cap / sizeof(int64_t)) / wave.count;
         
         tier2_meta.resize(wave.count);
-        for(uint32_t i = 0; i < wave.count; ++i) {
+        for (uint32_t i = 0; i < wave.count; ++i) {
             tier2_meta[i].queued_indices = tier2_arena + (i * t2_chunk);
             tier2_meta[i].capacity = static_cast<int64_t>(t2_chunk);
             tier2_meta[i].reset();
         }
 
         for (uint32_t i = 0; i < wave.count; ++i) {
-            _clean_selections(current_wave_nodes[i], wave_workspaces[i]);
+            _clean_selections(current_wave_nodes[i], wave_workspaces[i], wave_transient_slices[i]);
         }
 
         _batch_setup_wave(current_wave_nodes.data(), wave.count);
         
         _batch_prepare_wave(current_wave_nodes.data(), wave.count, p_delta, wave_workspaces.data());
 
+        active_wave_telemetry_index = static_cast<uint32_t>(last_wave_telemetry.size());
+        last_wave_telemetry.push_back(WaveTelemetryPOD{ w, 0, 0, 0, 0.0, 0.0, 0.0, 0, false });
+
         _batch_execute_wave(current_wave_nodes.data(), wave.count, p_delta, wave_workspaces.data());
+
+        uint32_t wave_t2_cmds = 0;
+        for (uint32_t i = 0; i < wave.count; ++i) {
+            if (tier2_meta[i].count > 0 && tier2_meta[i].target_buffer_id != 0) {
+                wave_t2_cmds += static_cast<uint32_t>(tier2_meta[i].count);
+            }
+        }
+        last_wave_telemetry[active_wave_telemetry_index].tier2_command_count = wave_t2_cmds;
+        last_tick_telemetry.tier2_command_count += wave_t2_cmds;
         
         _process_tier2_commands(current_wave_nodes.data(), wave.count);
         
@@ -256,10 +362,14 @@ void TaskGraphDOD::execute_graph_dod(double p_delta) {
 
     _process_tier1_commands();
 
+    last_tick_telemetry.wave_count = static_cast<uint32_t>(last_wave_telemetry.size());
+    last_tick_telemetry.total_tick_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tick_start_tp).count();
+
     manager->release_grant(global_grant);
 }
 
-void TaskGraphDOD::_clean_selections(NodeID p_id, void* p_workspace) {
+void TaskGraphDOD::_clean_selections(NodeID p_id, void* p_workspace, const TransientSlice& p_slice) {
     SelectionMetadata* meta = get_selection_meta(p_id);
     if (!meta || meta->dirty_parts_mask == 0) return;
 
@@ -271,7 +381,7 @@ void TaskGraphDOD::_clean_selections(NodeID p_id, void* p_workspace) {
     if (type == TaskTypeDOD::NATIVE_CPU || type == TaskTypeDOD::QUERY_CULLER) {
         TaskCPUMetadata& cpu_meta = cpu_metadata[p_id];
         if (cpu_meta.native_interface) {
-            TaskContextPOD ctx{ 0.0, grant, manager, nullptr, nullptr, p_workspace }; 
+            TaskContextPOD ctx{ 0.0, grant, manager, nullptr, nullptr, p_workspace, p_slice }; 
             cpu_meta.native_interface->cull_selections(ctx, meta->dirty_parts_mask);
         }
     }
@@ -336,7 +446,7 @@ void TaskGraphDOD::_batch_prepare_wave(const NodeID* p_nodes, uint32_t p_count, 
             if (meta.native_interface && grant) {
                 // Construct the context. 
                 // Note: tier2_meta uses the wave-local index 'i', tier1 uses absolute 'id'
-                TaskContextPOD ctx{ p_delta, grant, manager, &tier1_meta[id], &tier2_meta[i], p_workspaces[i] };
+                TaskContextPOD ctx{ p_delta, grant, manager, &tier1_meta[id], &tier2_meta[i], p_workspaces[i], wave_transient_slices[i] };
                 
                 // Phase 0: Execute single-threaded memory topology baking
                 meta.native_interface->prepare(ctx);
@@ -381,56 +491,203 @@ void TaskGraphDOD::_batch_setup_wave(const NodeID* p_nodes, uint32_t p_count) {
     }
 }
 
+void TaskGraphDOD::_execute_cpu_bucket_inline(const NodeID* p_nodes, double p_delta, void** p_workspaces) {
+    for (uint32_t wave_slot : wave_cpu_indices) {
+        const NodeID id = p_nodes[wave_slot];
+        MemoryGrantPOD* grant = get_grant_mutable(id);
+        if (!grant) continue;
+
+        TaskCPUMetadata& meta = cpu_metadata[id];
+        if (meta.native_interface) {
+            TaskContextPOD ctx{ p_delta, grant, manager, &tier1_meta[id], &tier2_meta[wave_slot], p_workspaces[wave_slot], wave_transient_slices[wave_slot] };
+            meta.native_interface->execute(ctx);
+        } else {
+            godot::UtilityFunctions::print(godot::vformat("[DOD Error] Node ID: %d skipped! NATIVE_CPU task has a NULL native_interface pointer.", id));
+        }
+    }
+}
+
+void TaskGraphDOD::_record_gpu_compute_bucket(const NodeID* p_nodes) {
+    if (wave_gpu_indices.empty() || !rd) return;
+
+    int64_t compute_list = rd->compute_list_begin();
+    for (uint32_t wave_slot : wave_gpu_indices) {
+        const NodeID id = p_nodes[wave_slot];
+        MemoryGrantPOD* grant = get_grant_mutable(id);
+        if (!grant) continue;
+
+        const TaskGPUMetadata& meta = gpu_metadata[id];
+        if (grant->uniform_set_handle != 0 && meta.pipeline_rid.is_valid()) {
+            godot::RID uniform_set;
+            *(reinterpret_cast<uint64_t*>(&uniform_set)) = grant->uniform_set_handle;
+
+            rd->compute_list_bind_compute_pipeline(compute_list, meta.pipeline_rid);
+            rd->compute_list_bind_uniform_set(compute_list, uniform_set, 0);
+            rd->compute_list_dispatch(compute_list, meta.dispatch_x, meta.dispatch_y, meta.dispatch_z);
+        }
+    }
+    rd->compute_list_end();
+}
+
+void TaskGraphDOD::_execute_reflection_bucket(const NodeID* p_nodes, double p_delta) {
+    for (uint32_t wave_slot : wave_reflection_indices) {
+        const NodeID id = p_nodes[wave_slot];
+        TaskCPUMetadata& meta = cpu_metadata[id];
+        if (meta.reflection_target && meta.execution_method != godot::StringName()) {
+            meta.reflection_target->call(meta.execution_method, p_delta);
+        }
+    }
+}
+
 void TaskGraphDOD::_batch_execute_wave(const NodeID* p_nodes, uint32_t p_count, double p_delta, void** p_workspaces) {
-    int64_t compute_list = -1;
+    // 1. Partition wave nodes into execution-domain buckets (reusing pre-allocated vectors)
+    wave_cpu_indices.clear();
+    wave_gpu_indices.clear();
+    wave_reflection_indices.clear();
 
     for (uint32_t i = 0; i < p_count; ++i) {
-        NodeID id = p_nodes[i];
-        TaskTypeDOD type = task_types[id];
-
+        const NodeID id = p_nodes[i];
         MemoryGrantPOD* grant = get_grant_mutable(id);
         if (!grant) {
             godot::UtilityFunctions::printerr(godot::vformat("[DOD Warning] Node ID: %d skipped! get_grant_mutable returned nullptr. (Is active_grants[id].active true?)", id));
             continue;
         }
 
-        switch (type) {
+        switch (task_types[id]) {
             case TaskTypeDOD::QUERY_CULLER:
-            case TaskTypeDOD::NATIVE_CPU: {
-                TaskCPUMetadata& meta = cpu_metadata[id];
-                if (meta.native_interface) {
-                    TaskContextPOD ctx{ p_delta, grant, manager, &tier1_meta[id], &tier2_meta[i], p_workspaces[i] };
-                    meta.native_interface->execute(ctx);
-                }else {
-                    godot::UtilityFunctions::print(godot::vformat("[DOD Error] Node ID: %d skipped! NATIVE_CPU task has a NULL native_interface pointer.", id));
-                }
-            } break;
-
-            case TaskTypeDOD::COMPUTE_GPU: {
-                if (compute_list == -1 && rd) compute_list = rd->compute_list_begin();
-                
-                const TaskGPUMetadata& meta = gpu_metadata[id];
-                if (grant->uniform_set_handle != 0 && meta.pipeline_rid.is_valid()) {
-                    godot::RID uniform_set;
-                    *(reinterpret_cast<uint64_t*>(&uniform_set)) = grant->uniform_set_handle;
-
-                    rd->compute_list_bind_compute_pipeline(compute_list, meta.pipeline_rid);
-                    rd->compute_list_bind_uniform_set(compute_list, uniform_set, 0);
-                    rd->compute_list_dispatch(compute_list, meta.dispatch_x, meta.dispatch_y, meta.dispatch_z);
-                }
-            } break;
-
-            case TaskTypeDOD::GODOT_REFLECTION: {
-                TaskCPUMetadata& meta = cpu_metadata[id];
-                if (meta.reflection_target && meta.execution_method != godot::StringName()) {
-                    meta.reflection_target->call(meta.execution_method, p_delta);
-                }
-            } break;
+            case TaskTypeDOD::NATIVE_CPU:
+                wave_cpu_indices.push_back(i);
+                break;
+            case TaskTypeDOD::COMPUTE_GPU:
+                wave_gpu_indices.push_back(i);
+                break;
+            case TaskTypeDOD::GODOT_REFLECTION:
+                wave_reflection_indices.push_back(i);
+                break;
         }
     }
 
-    if (compute_list != -1 && rd) {
-        rd->compute_list_end();
+    WaveTelemetryPOD* wave_tel = (active_wave_telemetry_index < last_wave_telemetry.size())
+        ? &last_wave_telemetry[active_wave_telemetry_index]
+        : nullptr;
+    if (wave_tel) {
+        wave_tel->cpu_node_count = static_cast<uint32_t>(wave_cpu_indices.size());
+        wave_tel->gpu_node_count = static_cast<uint32_t>(wave_gpu_indices.size());
+        wave_tel->reflection_node_count = static_cast<uint32_t>(wave_reflection_indices.size());
+    }
+
+    godot::WorkerThreadPool* pool = godot::WorkerThreadPool::get_singleton();
+    // Deadlock prevention: never spawn/await nested group tasks from inside an active WorkerThreadPool worker.
+    const bool can_use_worker_pool =
+        parallel_execution_enabled &&
+        pool != nullptr &&
+        worker_dispatch_callable.is_valid() &&
+        pool->get_caller_task_id() == -1;
+
+    // 2. Multi-Node Parallel CPU Wave Dispatch
+    if (can_use_worker_pool && wave_cpu_indices.size() > 1) {
+        wave_dispatch_state.mode = WaveDispatchState::Mode::WAVE_NODES;
+        wave_dispatch_state.wave_nodes = p_nodes;
+        wave_dispatch_state.workspaces = p_workspaces;
+        wave_dispatch_state.delta = p_delta;
+
+        const auto cpu_t0 = std::chrono::steady_clock::now();
+        const int64_t group_id = pool->add_group_task(
+            worker_dispatch_callable,
+            static_cast<int32_t>(wave_cpu_indices.size()),
+            -1,     // auto tasks_needed
+            true,   // high_priority for frame-critical simulation waves
+            "IdeamTaskGraphWave"
+        );
+
+        // Overlap GPU compute list recording & main-thread reflection on the calling thread
+        const auto gpu_t0 = std::chrono::steady_clock::now();
+        _record_gpu_compute_bucket(p_nodes);
+        const auto ref_t0 = std::chrono::steady_clock::now();
+        _execute_reflection_bucket(p_nodes, p_delta);
+        const auto ref_t1 = std::chrono::steady_clock::now();
+
+        // Barrier: wait for all CPU workers in this wave before Tier 2 resolution
+        pool->wait_for_group_task_completion(group_id);
+        const auto cpu_t1 = std::chrono::steady_clock::now();
+
+        if (wave_tel) {
+            wave_tel->used_worker_pool = true;
+            wave_tel->gpu_dispatch_ms = std::chrono::duration<double, std::milli>(ref_t0 - gpu_t0).count();
+            wave_tel->reflection_ms = std::chrono::duration<double, std::milli>(ref_t1 - ref_t0).count();
+            wave_tel->cpu_worker_ms = std::chrono::duration<double, std::milli>(cpu_t1 - cpu_t0).count();
+        }
+        return;
+    }
+
+    // 3. Intra-Task Parallel Slicing for a Single Heavy NATIVE_CPU Node
+    if (can_use_worker_pool && wave_cpu_indices.size() == 1) {
+        const uint32_t wave_slot = wave_cpu_indices[0];
+        const NodeID id = p_nodes[wave_slot];
+        MemoryGrantPOD* grant = get_grant_mutable(id);
+        TaskCPUMetadata& meta = cpu_metadata[id];
+
+        if (task_types[id] == TaskTypeDOD::NATIVE_CPU &&
+            meta.native_interface &&
+            grant &&
+            meta.native_interface->supports_parallel_range()) {
+            TaskContextPOD query_ctx{ p_delta, grant, manager, &tier1_meta[id], &tier2_meta[wave_slot], p_workspaces[wave_slot], wave_transient_slices[wave_slot] };
+            int64_t total_elements = meta.native_interface->get_parallel_element_count(query_ctx);
+            if (total_elements <= 0 && grant->part_count > 0 && grant->parts[0].selection.mode == SelectionMode::RANGE) {
+                total_elements = grant->parts[0].selection.element_count;
+            }
+
+            if (total_elements >= PARALLEL_MIN_ELEMENTS) {
+                const int64_t hw_threads = std::max<int64_t>(2, static_cast<int64_t>(std::thread::hardware_concurrency()));
+                // Target ~2 chunks per core for good load balancing, aligned to PARALLEL_CHUNK_ALIGN (64 elements)
+                const int64_t target_chunks = hw_threads * 2;
+                int64_t raw_chunk = (total_elements + target_chunks - 1) / target_chunks;
+                int64_t aligned_chunk = ((raw_chunk + PARALLEL_CHUNK_ALIGN - 1) / PARALLEL_CHUNK_ALIGN) * PARALLEL_CHUNK_ALIGN;
+                aligned_chunk = std::max<int64_t>(PARALLEL_CHUNK_ALIGN, aligned_chunk);
+
+                const int32_t chunk_count = static_cast<int32_t>((total_elements + aligned_chunk - 1) / aligned_chunk);
+                if (chunk_count > 1) {
+                    wave_dispatch_state.mode = WaveDispatchState::Mode::SINGLE_NODE_RANGE;
+                    wave_dispatch_state.wave_nodes = p_nodes;
+                    wave_dispatch_state.workspaces = p_workspaces;
+                    wave_dispatch_state.delta = p_delta;
+                    wave_dispatch_state.range_node_id = id;
+                    wave_dispatch_state.range_wave_slot = wave_slot;
+                    wave_dispatch_state.range_total_elements = total_elements;
+                    wave_dispatch_state.range_chunk_size = aligned_chunk;
+
+                    const int64_t group_id = pool->add_group_task(
+                        worker_dispatch_callable,
+                        chunk_count,
+                        -1,
+                        true,
+                        "IdeamTaskGraphRangeSlice"
+                    );
+
+                    _record_gpu_compute_bucket(p_nodes);
+                    _execute_reflection_bucket(p_nodes, p_delta);
+
+                    pool->wait_for_group_task_completion(group_id);
+                    return;
+                }
+            }
+        }
+    }
+
+    // 4. Inline Single-Thread Fast Path (Zero WorkerThreadPool Wake-Up Latency)
+    const auto t0 = std::chrono::steady_clock::now();
+    _execute_cpu_bucket_inline(p_nodes, p_delta, p_workspaces);
+    const auto t1 = std::chrono::steady_clock::now();
+    _record_gpu_compute_bucket(p_nodes);
+    const auto t2 = std::chrono::steady_clock::now();
+    _execute_reflection_bucket(p_nodes, p_delta);
+    const auto t3 = std::chrono::steady_clock::now();
+
+    if (wave_tel) {
+        wave_tel->used_worker_pool = false;
+        wave_tel->cpu_worker_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        wave_tel->gpu_dispatch_ms = std::chrono::duration<double, std::milli>(t2 - t1).count();
+        wave_tel->reflection_ms = std::chrono::duration<double, std::milli>(t3 - t2).count();
     }
 }
 
@@ -471,8 +728,70 @@ void TaskGraphDOD::_process_tier2_commands(const NodeID* p_nodes, uint32_t p_cou
 }
 
 void TaskGraphDOD::_process_tier1_commands() {
+    if (!manager) {
+        for (auto& meta : tier1_meta) meta.reset();
+        return;
+    }
+
     for (auto& meta : tier1_meta) {
-        meta.reset(); 
+        if (!meta.arena_ptr || meta.write_offset == 0) {
+            meta.reset();
+            continue;
+        }
+
+        uint32_t read_cursor = 0;
+        while (read_cursor + sizeof(Tier1CommandHeader) <= meta.write_offset) {
+            Tier1CommandHeader header{};
+            std::memcpy(&header, meta.arena_ptr + read_cursor, sizeof(Tier1CommandHeader));
+
+            // Guard against malformed or legacy zero-sized entries to prevent infinite loops
+            if (header.byte_size < sizeof(Tier1CommandHeader) ||
+                read_cursor + header.byte_size > meta.write_offset) {
+                break;
+            }
+
+            switch (header.type) {
+                case Tier1CommandType::RESIZE_BUFFER: {
+                    if (header.byte_size >= sizeof(Tier1ResizeBufferCommand)) {
+                        Tier1ResizeBufferCommand cmd{};
+                        std::memcpy(&cmd, meta.arena_ptr + read_cursor, sizeof(Tier1ResizeBufferCommand));
+                        manager->resize_buffer(cmd.header.target_buffer_id, static_cast<size_t>(cmd.new_size_bytes));
+                    }
+                } break;
+
+                case Tier1CommandType::FREE_BUFFER: {
+                    manager->free_buffer(header.target_buffer_id);
+                } break;
+
+                case Tier1CommandType::SCALE_MEMORY_BUDGET: {
+                    if (header.byte_size >= sizeof(Tier1ScaleMemoryBudgetCommand)) {
+                        Tier1ScaleMemoryBudgetCommand cmd{};
+                        std::memcpy(&cmd, meta.arena_ptr + read_cursor, sizeof(Tier1ScaleMemoryBudgetCommand));
+                        const bool shrink_master = (cmd.header.flags & 1u) != 0;
+                        manager->apply_memory_scale(cmd.scale_factor, shrink_master);
+                    }
+                } break;
+
+                case Tier1CommandType::COMPACT_STEP: {
+                    if (header.byte_size >= sizeof(Tier1CompactStepCommand)) {
+                        Tier1CompactStepCommand cmd{};
+                        std::memcpy(&cmd, meta.arena_ptr + read_cursor, sizeof(Tier1CompactStepCommand));
+                        manager->compact_step(static_cast<size_t>(cmd.max_bytes_budget));
+                    }
+                } break;
+
+                case Tier1CommandType::BUBBLE_SELECTION:
+                case Tier1CommandType::CREATE_BUFFER:
+                default:
+                    // Handled by SubGraphTask::_harvest_child_commands() or skipped safely via byte_size
+                    break;
+            }
+
+            last_tick_telemetry.tier1_command_count++;
+            read_cursor += header.byte_size;
+        }
+
+        meta.reset();
     }
 }
 
@@ -614,6 +933,12 @@ void TaskGraphDOD::clear() {
     baked_connections.clear();
     owned_native_tasks.clear(); // Important: Cleans up instantiated tasks
     child_graphs.clear();
+    current_wave_nodes.clear();
+    wave_workspaces.clear();
+    wave_transient_slices.clear();
+    wave_cpu_indices.clear();
+    wave_gpu_indices.clear();
+    wave_reflection_indices.clear();
     MemoryGraphDOD::clear();
 }
 

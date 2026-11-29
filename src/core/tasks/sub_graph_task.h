@@ -33,6 +33,12 @@ private:
 public:
     explicit SubGraphTask(TaskGraphDOD* p_child_graph = nullptr) 
         : child_graph(p_child_graph) {}
+
+    [[nodiscard]] size_t get_transient_requirement(const TaskContextPOD& p_context) const override {
+        (void)p_context;
+        if (!child_graph) return 0;
+        return child_graph->get_max_wave_transient_requirement();
+    }
     
     inline void apply_properties(const godot::Dictionary& p_props) override {
         // 1. Unbox the compiled graph pointer
@@ -77,6 +83,7 @@ public:
     }
 
     inline void prepare(const TaskContextPOD& p_context) override {
+        (void)p_context;
         if (!child_graph) [[unlikely]] return;
         child_graph->sync_with_manager();
     }
@@ -106,23 +113,22 @@ public:
             child_graph->inject_external_grant(map.child_node_id, injected_grant);
         }
 
-        // --- Phase 2: Frame Protection ---
-        // CRITICAL: The child graph's wave execution will call manager->reset_transient().
-        // We MUST preserve the parent's lock-free bump offset, or the child will 
-        // obliterate the transient workspaces of this task's siblings.
-        size_t transient_mark = p_context.manager->get_transient_mark();
+        // --- Phase 2: Isolated Per-Node Sub-Arena Execution ---
+        // Passing a local TransientSlice copy guarantees child_graph NEVER calls
+        // manager->reset_transient() and cannot clobber sibling wave nodes running
+        // concurrently on other WorkerThreadPool threads.
+        // WorkerThreadPool::get_caller_task_id() != -1 inside TaskGraphDOD::_batch_execute_wave()
+        // automatically keeps nested child waves inline to prevent pool-saturation deadlocks.
+        TransientSlice child_slice = p_context.transient_slice;
+        child_graph->execute_graph_dod(p_context.delta, &child_slice);
 
-        // --- Phase 3: Synchronous Sub-Graph Execution ---
-        child_graph->execute_graph_dod(p_context.delta);
-
-        // --- Phase 4: Frame Restoration ---
-        p_context.manager->restore_transient_mark(transient_mark);
-
-        // --- Phase 5: Tier 1 -> Tier 2 Command Bubbling ---
+        // --- Phase 3: Tier 1 -> Tier 2 Command Bubbling ---
         _harvest_child_commands(p_context);
     }
 
     inline void cull_selections(const TaskContextPOD& p_context, uint8_t p_dirty_mask) override {
+        (void)p_context;
+        (void)p_dirty_mask;
         // If the parent Graph dynamically culls a selection, the SubGraphTask automatically 
         // passes that culled MemoryBufferSelectionPOD down during the next execute() phase.
     }
@@ -145,7 +151,7 @@ private:
             // Linear scan through the raw byte bump-allocator
             uint32_t read_cursor = 0;
             while (read_cursor + sizeof(uint32_t) <= arena.write_offset) {
-                // Peak at the signature to identify our Bubble command
+                // Peek at the signature to identify our Bubble command
                 uint32_t signature = *reinterpret_cast<uint32_t*>(arena.arena_ptr + read_cursor);
                 
                 if (signature == BubbleSelectionCommand::COMMAND_SIGNATURE) {
@@ -160,12 +166,12 @@ private:
                         
                         read_cursor += sizeof(BubbleSelectionCommand);
                     } else {
-                        break; // Corrupted or truncated command tail
+                        break; // Truncated buffer safeguard
                     }
                 } else {
-                    // If the child pushed other custom commands, we must gracefully skip them.
-                    // Note: This requires all custom Tier 1 commands to have a consistent header size
-                    // if you plan to mix and match. For now, assuming only Bubble commands exist.
+                    // Unrecognized Tier 1 command (e.g., ResizeBufferCommand). 
+                    // For safety in raw byte buffers, if you mix custom Tier 1 commands, 
+                    // ensure all commands share a consistent header size so you can skip them.
                     break; 
                 }
             }
@@ -174,3 +180,5 @@ private:
 };
 
 } // namespace ideam::core
+
+ // IDEAM_CORE_SUB_GRAPH_TASK_H

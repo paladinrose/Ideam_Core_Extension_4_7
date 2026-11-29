@@ -1,13 +1,23 @@
 #include "task_graph_host.h"
+#include <godot_cpp/variant/callable.hpp>
 #include <godot_cpp/variant/utility_functions.hpp>
 
 namespace ideam::godot_ext {
+
+TaskGraphHost::~TaskGraphHost() {
+    if (active_graph) {
+        active_graph->set_worker_dispatch_callable(godot::Callable());
+    }
+}
 
 void TaskGraphHost::_bind_methods() {
     // Methods
     godot::ClassDB::bind_method(godot::D_METHOD("setup"), &TaskGraphHost::setup);
     godot::ClassDB::bind_method(godot::D_METHOD("execute_graph", "delta"), &TaskGraphHost::execute_graph);
     godot::ClassDB::bind_method(godot::D_METHOD("is_ready"), &TaskGraphHost::is_ready);
+    godot::ClassDB::bind_method(godot::D_METHOD("get_wave_telemetry"), &TaskGraphHost::get_wave_telemetry);
+    godot::ClassDB::bind_method(godot::D_METHOD("get_last_tick_telemetry"), &TaskGraphHost::get_last_tick_telemetry);
+    godot::ClassDB::bind_method(godot::D_METHOD("_dispatch_wave_element", "element_index"), &TaskGraphHost::_dispatch_wave_element);
 
     // Property Setters / Getters
     godot::ClassDB::bind_method(godot::D_METHOD("set_graph_resource", "resource"), &TaskGraphHost::set_graph_resource);
@@ -19,10 +29,14 @@ void TaskGraphHost::_bind_methods() {
     godot::ClassDB::bind_method(godot::D_METHOD("set_shared_host_path", "path"), &TaskGraphHost::set_shared_host_path);
     godot::ClassDB::bind_method(godot::D_METHOD("get_shared_host_path"), &TaskGraphHost::get_shared_host_path);
 
+    godot::ClassDB::bind_method(godot::D_METHOD("set_parallel_execution", "enabled"), &TaskGraphHost::set_parallel_execution);
+    godot::ClassDB::bind_method(godot::D_METHOD("get_parallel_execution"), &TaskGraphHost::get_parallel_execution);
+
     // Inspector Properties
     godot::ClassDB::add_property("TaskGraphHost", godot::PropertyInfo(godot::Variant::OBJECT, "graph_resource", godot::PROPERTY_HINT_RESOURCE_TYPE, "TaskGraphResource"), "set_graph_resource", "get_graph_resource");
     godot::ClassDB::add_property("TaskGraphHost", godot::PropertyInfo(godot::Variant::BOOL, "is_shared"), "set_is_shared", "get_is_shared");
     godot::ClassDB::add_property("TaskGraphHost", godot::PropertyInfo(godot::Variant::NODE_PATH, "shared_host_path", godot::PROPERTY_HINT_NODE_PATH_VALID_TYPES, "TaskGraphHost"), "set_shared_host_path", "get_shared_host_path");
+    godot::ClassDB::add_property("TaskGraphHost", godot::PropertyInfo(godot::Variant::BOOL, "parallel_execution"), "set_parallel_execution", "get_parallel_execution");
 }
 
 void TaskGraphHost::set_graph_resource(const godot::Ref<TaskGraphResource>& p_resource) {
@@ -48,6 +62,29 @@ void TaskGraphHost::set_shared_host_path(const godot::NodePath& p_path) {
 
 godot::NodePath TaskGraphHost::get_shared_host_path() const {
     return shared_host_path;
+}
+
+void TaskGraphHost::set_parallel_execution(bool p_enabled) {
+    parallel_execution = p_enabled;
+    if (active_graph) {
+        active_graph->set_parallel_execution_enabled(p_enabled);
+    }
+}
+
+bool TaskGraphHost::get_parallel_execution() const {
+    return parallel_execution;
+}
+
+void TaskGraphHost::_bind_worker_dispatch() {
+    if (!active_graph) return;
+    active_graph->set_parallel_execution_enabled(parallel_execution);
+    active_graph->set_worker_dispatch_callable(godot::Callable(this, "_dispatch_wave_element"));
+}
+
+void TaskGraphHost::_dispatch_wave_element(int32_t p_element_index) {
+    if (active_graph) {
+        active_graph->dispatch_wave_element(p_element_index);
+    }
 }
 
 bool TaskGraphHost::is_ready() const {
@@ -90,6 +127,7 @@ void TaskGraphHost::_setup_isolated() {
     active_graph = graph_resource->compile_to_task_graph(active_manager.get(), ui_to_dod_map);
     
     ERR_FAIL_COND_MSG(active_graph == nullptr, "TaskGraphHost: TaskGraphResource failed to compile a valid graph.");
+    _bind_worker_dispatch();
 }
 
 void TaskGraphHost::_setup_shared() {
@@ -108,6 +146,7 @@ void TaskGraphHost::_setup_shared() {
     // and successfully allocated a memory footprint large enough to house this node's tasks.
     active_graph = graph_resource->compile_to_task_graph(active_manager.get(), ui_to_dod_map);
     ERR_FAIL_COND_MSG(active_graph == nullptr, "TaskGraphHost: TaskGraphResource failed to compile a valid graph.");
+    _bind_worker_dispatch();
 }
 
 void TaskGraphHost::execute_graph(double p_delta) {
@@ -118,6 +157,36 @@ void TaskGraphHost::execute_graph(double p_delta) {
 
     active_graph->execute_graph_dod(p_delta);
     graph_resource->sync_execution_snapshots(active_graph, ui_to_dod_map);
+}
+
+godot::TypedArray<godot::Dictionary> TaskGraphHost::get_wave_telemetry() const {
+    godot::TypedArray<godot::Dictionary> result;
+    if (!active_graph) return result;
+    for (const auto& w : active_graph->get_last_wave_telemetry()) {
+        godot::Dictionary d;
+        d["wave_index"] = static_cast<int64_t>(w.wave_index);
+        d["cpu_node_count"] = static_cast<int64_t>(w.cpu_node_count);
+        d["gpu_node_count"] = static_cast<int64_t>(w.gpu_node_count);
+        d["reflection_node_count"] = static_cast<int64_t>(w.reflection_node_count);
+        d["cpu_worker_ms"] = w.cpu_worker_ms;
+        d["gpu_dispatch_ms"] = w.gpu_dispatch_ms;
+        d["reflection_ms"] = w.reflection_ms;
+        d["tier2_command_count"] = static_cast<int64_t>(w.tier2_command_count);
+        d["used_worker_pool"] = w.used_worker_pool;
+        result.push_back(d);
+    }
+    return result;
+}
+
+godot::Dictionary TaskGraphHost::get_last_tick_telemetry() const {
+    godot::Dictionary d;
+    if (!active_graph) return d;
+    const auto& t = active_graph->get_last_tick_telemetry();
+    d["total_tick_ms"] = t.total_tick_ms;
+    d["wave_count"] = static_cast<int64_t>(t.wave_count);
+    d["tier1_command_count"] = static_cast<int64_t>(t.tier1_command_count);
+    d["tier2_command_count"] = static_cast<int64_t>(t.tier2_command_count);
+    return d;
 }
 
 } // namespace ideam::godot_ext

@@ -95,7 +95,10 @@ public:
         return 0;
     }
     
-    virtual void cull_selections(const TaskContextPOD& p_context, uint8_t p_dirty_mask) override {}
+    virtual void cull_selections(const TaskContextPOD& p_context, uint8_t p_dirty_mask) override {
+        (void)p_context;
+        (void)p_dirty_mask;
+    }
 
     virtual void apply_properties(const godot::Dictionary& p_props) override { 
         apply_common_buffer_properties(logic, p_props);
@@ -108,6 +111,47 @@ public:
     virtual void prepare(const TaskContextPOD& p_context) override {
         if constexpr (requires { logic.prepare(p_context); }) {
             logic.prepare(p_context);
+        }
+    }
+
+    [[nodiscard]] virtual bool supports_parallel_range() const override {
+        if constexpr (requires(const T_Logic& l, const TaskContextPOD& c, T_View& v, int64_t s, int64_t n) {
+            l.template execute_range<T_View, T_Strategy>(c, v, s, n);
+        }) {
+            return true;
+        } else {
+            return false;
+        }
+    }
+
+    [[nodiscard]] virtual int64_t get_parallel_element_count(const TaskContextPOD& p_context) const override {
+        const uint32_t target_id = logic.get_target_buffer_id();
+        const GrantPartPOD* part = p_context.get_grant_part(target_id);
+        if (!part) return 0;
+
+        if (part->selection.mode == SelectionMode::RANGE) {
+            return part->selection.element_count;
+        }
+        if (part->selection.mode == SelectionMode::DENSE) {
+            return part->selection.capacity;
+        }
+        return part->selection.element_count;
+    }
+
+    virtual void execute_range(const TaskContextPOD& p_context, int64_t p_start, int64_t p_count) override {
+        if constexpr (requires(const T_Logic& l, const TaskContextPOD& c, T_View& v, int64_t s, int64_t n) {
+            l.template execute_range<T_View, T_Strategy>(c, v, s, n);
+        }) {
+            const uint32_t target_id = logic.get_target_buffer_id();
+            const GrantPartPOD* part = p_context.get_grant_part(target_id);
+            if (!part) return;
+
+            T_View view = assemble_view<T_Logic, T_View>(logic, p_context, part);
+            logic.template execute_range<T_View, T_Strategy>(p_context, view, p_start, p_count);
+        } else {
+            (void)p_start;
+            (void)p_count;
+            execute(p_context);
         }
     }
 

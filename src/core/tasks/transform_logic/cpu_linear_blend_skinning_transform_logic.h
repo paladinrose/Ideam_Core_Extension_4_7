@@ -150,8 +150,6 @@ struct alignas(64) CPULinearBlendSkinningTransformLogic {
     void apply_properties(const godot::Dictionary& p_props) noexcept {
         if (p_props.has("out_vertex_buffer_id")) {
             out_vertex_buffer_id = static_cast<uint32_t>(static_cast<int64_t>(p_props["out_vertex_buffer_id"]));
-        } else if (p_props.has("target_buffer_id")) {
-            out_vertex_buffer_id = static_cast<uint32_t>(static_cast<int64_t>(p_props["target_buffer_id"]));
         }
         if (p_props.has("rest_vertex_buffer_id")) {
             rest_vertex_buffer_id = static_cast<uint32_t>(static_cast<int64_t>(p_props["rest_vertex_buffer_id"]));
@@ -200,7 +198,7 @@ struct alignas(64) CPULinearBlendSkinningTransformLogic {
             const GrantPartPOD* rvert_part = (rest_vertex_buffer_id != INVALID_ID && rest_vertex_buffer_id != out_vertex_buffer_id)
                 ? p_context.get_grant_part(rest_vertex_buffer_id)
                 : nullptr;
-            const godot::Vector3* __restrict rest_verts = (rvert_part && rvert_part->raw_base_ptr)
+            const godot::Vector3* IDEAM_RESTRICT rest_verts = (rvert_part && rvert_part->raw_base_ptr)
                 ? reinterpret_cast<const godot::Vector3*>(rvert_part->raw_base_ptr)
                 : nullptr;
 
@@ -210,23 +208,23 @@ struct alignas(64) CPULinearBlendSkinningTransformLogic {
             const int64_t max_verts = std::min({vert_cap, bidx_cap, bwgt_cap});
             if (max_verts <= 0) return;
 
-            const int32_t* __restrict bone_indices = reinterpret_cast<const int32_t*>(bidx_part->raw_base_ptr);
-            const float* __restrict bone_weights   = reinterpret_cast<const float*>(bwgt_part->raw_base_ptr);
+            const int32_t* IDEAM_RESTRICT bone_indices = reinterpret_cast<const int32_t*>(bidx_part->raw_base_ptr);
+            const float* IDEAM_RESTRICT bone_weights   = reinterpret_cast<const float*>(bwgt_part->raw_base_ptr);
 
-            const godot::Transform3D* __restrict global_poses = reinterpret_cast<const godot::Transform3D*>(gpose_part->raw_base_ptr);
+            const godot::Transform3D* IDEAM_RESTRICT global_poses = reinterpret_cast<const godot::Transform3D*>(gpose_part->raw_base_ptr);
             int64_t bone_count = static_cast<int64_t>(gpose_part->capacity_bytes / sizeof(godot::Transform3D));
             if (bone_count <= 0) return;
 
             // Pre-multiply skinning palette M_b = G_b * B_b^-1 into local_workspace if inv_bind_pose_buffer_id is provided
-            const godot::Transform3D* __restrict skin_palette = global_poses;
+            const godot::Transform3D* IDEAM_RESTRICT skin_palette = global_poses;
             if (inv_bind_pose_buffer_id != INVALID_ID) {
                 if (const GrantPartPOD* ibind_part = p_context.get_grant_part(inv_bind_pose_buffer_id)) {
                     if (ibind_part->raw_base_ptr && p_context.local_workspace) {
-                        const godot::Transform3D* __restrict inv_binds = reinterpret_cast<const godot::Transform3D*>(ibind_part->raw_base_ptr);
+                        const godot::Transform3D* IDEAM_RESTRICT inv_binds = reinterpret_cast<const godot::Transform3D*>(ibind_part->raw_base_ptr);
                         const int64_t ibind_count = static_cast<int64_t>(ibind_part->capacity_bytes / sizeof(godot::Transform3D));
                         bone_count = std::min(bone_count, ibind_count);
 
-                        godot::Transform3D* __restrict palette_ws = reinterpret_cast<godot::Transform3D*>(p_context.local_workspace);
+                        godot::Transform3D* IDEAM_RESTRICT palette_ws = reinterpret_cast<godot::Transform3D*>(p_context.local_workspace);
                         for (int64_t b = 0; b < bone_count; ++b) {
                             palette_ws[b] = global_poses[b] * inv_binds[b];
                         }
@@ -238,10 +236,10 @@ struct alignas(64) CPULinearBlendSkinningTransformLogic {
             // Optional normal skinning buffers
             const GrantPartPOD* rnorm_part = (rest_normal_buffer_id != INVALID_ID) ? p_context.get_grant_part(rest_normal_buffer_id) : nullptr;
             const GrantPartPOD* onorm_part = (out_normal_buffer_id != INVALID_ID)  ? p_context.get_grant_part(out_normal_buffer_id)  : nullptr;
-            const godot::Vector3* __restrict rest_normals = (rnorm_part && rnorm_part->raw_base_ptr)
+            const godot::Vector3* IDEAM_RESTRICT rest_normals = (rnorm_part && rnorm_part->raw_base_ptr)
                 ? reinterpret_cast<const godot::Vector3*>(rnorm_part->raw_base_ptr)
                 : nullptr;
-            godot::Vector3* __restrict out_normals = (onorm_part && onorm_part->raw_base_ptr)
+            godot::Vector3* IDEAM_RESTRICT out_normals = (onorm_part && onorm_part->raw_base_ptr)
                 ? reinterpret_cast<godot::Vector3*>(onorm_part->raw_base_ptr)
                 : nullptr;
             const int64_t norm_cap = (rest_normals && out_normals)
@@ -299,23 +297,20 @@ struct alignas(64) CPULinearBlendSkinningTransformLogic {
                 }
             };
 
-            const MemoryBufferSelectionPOD& sel = out_part->selection;
-            if (sel.mode == SelectionMode::DENSE && sel.data.bitset) {
-                const uint64_t* bitset = sel.data.bitset;
-                const int64_t limit = std::min<int64_t>(sel.capacity, max_verts);
-                for (int64_t i = 0; i < limit; ++i) {
-                    if (bitset[i >> 6] & (1ULL << (i & 63))) skin_vertex(i);
+            // Hoisted SelectionMode dispatch: RANGE & full 64-bit DENSE words run contiguous
+            // loops, while partial DENSE words skip inactive bits via std::countr_zero.
+            out_part->selection.for_each_selected(
+                max_verts,
+                [&](int64_t p_start, int64_t p_count) noexcept {
+                    const int64_t end = p_start + p_count;
+                    for (int64_t i = p_start; i < end; ++i) {
+                        skin_vertex(i);
+                    }
+                },
+                [&](int64_t p_index) noexcept {
+                    skin_vertex(p_index);
                 }
-            } else if (sel.mode == SelectionMode::SPARSE && sel.data.indices) {
-                for (int64_t i = 0; i < sel.element_count; ++i) {
-                    skin_vertex(sel.data.indices[i]);
-                }
-            } else {
-                const int64_t end = std::min<int64_t>(sel.start_index + sel.element_count, max_verts);
-                for (int64_t i = sel.start_index; i < end; ++i) {
-                    skin_vertex(i);
-                }
-            }
+            );
         }
     }
 

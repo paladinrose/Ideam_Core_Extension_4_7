@@ -146,6 +146,25 @@ void IdeamGeometryPlugin::_enter_tree() {
         },
         nullptr
     });
+
+    // Register CSGPolygonNode2D in ToolRegistry so Tools & IdeamTutorials discover it
+    {
+        godot::Ref<ToolDescriptor> csg_desc;
+        csg_desc.instantiate();
+        csg_desc->set_tool_id("CSGPolygonNode2D");
+        csg_desc->set_tier(TOOL_TIER_DOMAIN);
+        csg_desc->set_plugin_id("IdeamGeometry");
+        csg_desc->set_display_name("CSG Polygon 2D Hierarchy Builder");
+        csg_desc->set_description(
+            "SceneTree hierarchical 2D polygon and Spline2D CSG builder supporting Combine (Union), "
+            "Subtract (Difference), Intersection, and Non-Intersection (XOR) with decoupled output "
+            "sync to Polygon2DResource for 2D renderers, Controls, or Geometry2DProjector3D."
+        );
+        csg_desc->set_handled_classes(godot::PackedStringArray({"CSGPolygonNode2D", "Polygon2DResource", "Spline2DResource"}));
+        csg_desc->set_semantic_tags(godot::PackedStringArray({"geometry", "csg", "polygon", "spline", "boolean", "hierarchy"}));
+        csg_desc->set_help_topic_id("CSGPolygonNode2D");
+        reg.register_tool_descriptor(csg_desc);
+    }
 }
 
 void IdeamGeometryPlugin::_exit_tree() {
@@ -175,6 +194,7 @@ void IdeamGeometryPlugin::_exit_tree() {
         polygon_2d_inspector.unref();
     }
 
+    ToolRegistry::get_singleton().unregister_plugin_tools("IdeamGeometry");
     set_plugin_active("IdeamGeometry", false);
     if (auto *task_reg = core::IdeamTaskRegistry::get_singleton()) {
         task_reg->set_domain_pack_active("IdeamGeometry", false);

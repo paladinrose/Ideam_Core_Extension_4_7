@@ -464,6 +464,10 @@ void IdeamGizmoSession::_bind_methods() {
     ClassDB::bind_method(D_METHOD("clear_gizmos"), &IdeamGizmoSession::clear_gizmos);
     ClassDB::bind_method(D_METHOD("rebuild_gizmos_now"), &IdeamGizmoSession::rebuild_gizmos_now);
     ClassDB::bind_method(D_METHOD("handle_input_event", "event"), &IdeamGizmoSession::handle_input_event);
+    ClassDB::bind_method(
+        D_METHOD("handle_spatial_ray", "ray_origin", "ray_dir", "trigger_pressed", "trigger_just_pressed", "trigger_just_released"),
+        &IdeamGizmoSession::handle_spatial_ray
+    );
 
     ClassDB::bind_method(D_METHOD("_on_gizmo_redraw_requested"), &IdeamGizmoSession::_on_gizmo_redraw_requested);
     ClassDB::bind_method(D_METHOD("_on_theme_3d_changed", "theme_3d"), &IdeamGizmoSession::_on_theme_3d_changed);
@@ -779,6 +783,77 @@ bool IdeamGizmoSession::handle_input_event(const godot::Ref<godot::InputEvent> &
     }
 
     return false;
+}
+
+bool IdeamGizmoSession::handle_spatial_ray(
+    const godot::Vector3 &p_ray_origin,
+    const godot::Vector3 &p_ray_dir,
+    bool p_trigger_pressed,
+    bool p_trigger_just_pressed,
+    bool p_trigger_just_released
+) {
+    godot::Node3D *target = _resolve_target();
+    if (!target || !backend_) return false;
+
+    const GizmoRay ray{ p_ray_origin, p_ray_dir.normalized() };
+
+    if (p_trigger_just_pressed) {
+        int32_t hit_gizmo = -1;
+        int32_t hit_handle = -1;
+        if (backend_->pick_handle(ray, hit_gizmo, hit_handle, static_cast<real_t>(2.0))) {
+            if (hit_gizmo >= 0 && hit_gizmo < static_cast<int32_t>(gizmos_.size())) {
+                is_dragging_ = true;
+                drag_gizmo_ = hit_gizmo;
+                drag_handle_ = hit_handle;
+                drag_moved_ = false;
+                gizmos_[static_cast<size_t>(hit_gizmo)]->on_handle_drag_begin(target, hit_handle, ray);
+                redraw_dirty_ = true;
+                emit_signal("handle_drag_started", hit_handle);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    if (p_trigger_just_released && is_dragging_) {
+        const int32_t g_idx = drag_gizmo_;
+        const int32_t h_id = drag_handle_;
+        is_dragging_ = false;
+        drag_gizmo_ = -1;
+        drag_handle_ = -1;
+        if (g_idx >= 0 && g_idx < static_cast<int32_t>(gizmos_.size())) {
+            const godot::String gname = gizmos_[static_cast<size_t>(g_idx)]->get_gizmo_name();
+            gizmos_[static_cast<size_t>(g_idx)]->on_handle_drag_commit(target, h_id, false);
+            emit_signal("gizmo_handle_committed", gname, h_id, false);
+        }
+        redraw_dirty_ = true;
+        emit_signal("handle_drag_committed", h_id, false);
+        return true;
+    }
+
+    if (is_dragging_ && p_trigger_pressed) {
+        drag_moved_ = true;
+        if (drag_gizmo_ >= 0 && drag_gizmo_ < static_cast<int32_t>(gizmos_.size())) {
+            gizmos_[static_cast<size_t>(drag_gizmo_)]->on_handle_drag_update(target, drag_handle_, ray, modifiers_);
+            redraw_dirty_ = true;
+        }
+        return true;
+    }
+
+    // Hover feedback
+    int32_t hit_gizmo = -1;
+    int32_t hit_handle = -1;
+    const bool hit = backend_->pick_handle(ray, hit_gizmo, hit_handle, static_cast<real_t>(2.0));
+    if (hit && (hit_gizmo != hovered_gizmo_ || hit_handle != hovered_handle_)) {
+        hovered_gizmo_ = hit_gizmo;
+        hovered_handle_ = hit_handle;
+        redraw_dirty_ = true;
+    } else if (!hit && hovered_handle_ != -1) {
+        hovered_gizmo_ = -1;
+        hovered_handle_ = -1;
+        redraw_dirty_ = true;
+    }
+    return hit;
 }
 
 } // namespace ideam::godot_ext

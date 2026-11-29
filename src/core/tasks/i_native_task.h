@@ -29,6 +29,36 @@ struct LogicCategoryExtractor<T, std::void_t<decltype(T::ui_category)>> {
 };
 
 /**
+ * TransientSlice
+ * A thread-local sub-arena slice carved from MemoryManagerDOD during the single-threaded
+ * pre-wave allocation pass. Allows concurrent wave nodes (especially nested SubGraphTasks)
+ * to allocate and reset transient scratch memory without touching global manager->reset_transient().
+ */
+struct TransientSlice {
+    uint8_t* ptr = nullptr;
+    size_t capacity = 0;
+    size_t used = 0;
+
+    [[nodiscard]] inline void* allocate(size_t p_bytes, size_t p_alignment = 64) noexcept {
+        if (!ptr || p_bytes == 0) return nullptr;
+        const size_t align = (p_alignment > 0) ? p_alignment : 1;
+        const size_t aligned_used = (used + align - 1) & ~(align - 1);
+        if (aligned_used + p_bytes > capacity) return nullptr;
+        void* out = ptr + aligned_used;
+        used = aligned_used + p_bytes;
+        return out;
+    }
+
+    inline void reset() noexcept {
+        used = 0;
+    }
+
+    [[nodiscard]] inline bool is_valid() const noexcept {
+        return ptr != nullptr && capacity > 0;
+    }
+};
+
+/**
  * TaskContextPOD
  * Passed to native tasks to provide raw access to their pre-baked memory.
  * Augments standard pointers with direct access to the Manager and GrantParts 
@@ -45,6 +75,7 @@ struct TaskContextPOD {
 
     // --- Transient Workspace ---
     void* local_workspace = nullptr;                   // Dedicated, lock-free transient memory for this Node
+    TransientSlice transient_slice = {};               // Isolated sub-arena slice for nested SubGraphTasks
 
     // --- Command Queuing Methods (Inlined for DOD Fast Path) ---
     
@@ -186,21 +217,32 @@ public:
     virtual ~INativeTask() = default;
     
     virtual size_t get_transient_requirement(const TaskContextPOD& p_context) const { 
+        (void)p_context;
         return 0; 
     }
 
-    virtual void apply_properties(const godot::Dictionary& p_props) {}
+    virtual void apply_properties(const godot::Dictionary& p_props) { (void)p_props; }
     virtual void prepare(const TaskContextPOD& p_context) = 0;
     virtual void cull_selections(const TaskContextPOD& p_context, uint8_t p_dirty_mask) = 0;
     virtual void execute(const TaskContextPOD& p_context) = 0;
+
+    // --- Intra-Task Parallel Slicing Hooks ---
+    [[nodiscard]] virtual bool supports_parallel_range() const { return false; }
+    [[nodiscard]] virtual int64_t get_parallel_element_count(const TaskContextPOD& p_context) const {
+        (void)p_context;
+        return 0;
+    }
+    virtual void execute_range(const TaskContextPOD& p_context, int64_t p_start, int64_t p_count) {
+        (void)p_start;
+        (void)p_count;
+        execute(p_context);
+    }
     
     virtual godot::Ref<godot::Image> get_image_snapshot() const { return godot::Ref<godot::Image>(); }
     virtual void request_snapshot() {}
-    virtual void set_max_preview_size(int32_t p_size) {}
+    virtual void set_max_preview_size(int32_t p_size) { (void)p_size; }
     [[nodiscard]] virtual int32_t get_max_preview_size() const { return 0; }
     [[nodiscard]] virtual bool is_snapshot_requested() const { return false; }
-
-    
 };
 
 

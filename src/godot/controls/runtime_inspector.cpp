@@ -21,6 +21,7 @@ using namespace godot;
 namespace ideam::godot_ext {
 
 void RuntimeInspector::_bind_methods() {
+    ClassDB::bind_method(D_METHOD("inspect_object", "target", "undo_redo"), &RuntimeInspector::inspect_object, DEFVAL(Ref<IdeamUndoRedo>()));
     ADD_SIGNAL(MethodInfo("property_changed", 
         PropertyInfo(Variant::STRING_NAME, "property_name"),
         PropertyInfo(Variant::NIL, "new_value")));
@@ -753,9 +754,56 @@ void RuntimeInspector::_emit_property_changed(const StringName& p_prop_name, con
         return; 
     }
     
+    // Live Object/Node mutation bridge (VR Editor & Runtime Undo/Redo)
+    if (inspected_object_id_.is_valid()) {
+        if (Object* target = ObjectDB::get_instance(inspected_object_id_)) {
+            const Variant old_val = target->get(p_prop_name);
+            if (undo_redo_.is_valid()) {
+                undo_redo_->create_action(String("Edit ") + String(p_prop_name));
+                undo_redo_->add_do_property(target, p_prop_name, p_value);
+                undo_redo_->add_undo_property(target, p_prop_name, old_val);
+                undo_redo_->commit_action();
+            } else {
+                target->set(p_prop_name, p_value);
+            }
+        }
+    }
+
     // Standard flat property routing
     cached_state[p_prop_name] = p_value;
     emit_signal("property_changed", p_prop_name, p_value);
+}
+
+void RuntimeInspector::inspect_object(Object* p_target, const Ref<IdeamUndoRedo>& p_undo_redo) {
+    undo_redo_ = p_undo_redo;
+    if (!p_target) {
+        inspected_object_id_ = ObjectID();
+        clear_inspector();
+        return;
+    }
+
+    inspected_object_id_ = ObjectID(p_target->get_instance_id());
+    TypedArray<Dictionary> raw_props = p_target->get_property_list();
+    Array filtered_props;
+    Dictionary state;
+
+    for (int i = 0; i < raw_props.size(); ++i) {
+        Dictionary p = raw_props[i];
+        const int64_t usage = p.has("usage") ? static_cast<int64_t>(p["usage"]) : 0;
+        if ((usage & PROPERTY_USAGE_EDITOR) == 0) continue;
+        if ((usage & (PROPERTY_USAGE_CATEGORY | PROPERTY_USAGE_GROUP | PROPERTY_USAGE_SUBGROUP)) != 0) continue;
+
+        const String name = p.has("name") ? String(p["name"]) : String();
+        if (name.is_empty() || name == "script" || name.begins_with("_")) continue;
+
+        const int64_t vtype = p.has("type") ? static_cast<int64_t>(p["type"]) : Variant::NIL;
+        if (vtype == Variant::NIL) continue;
+
+        filtered_props.push_back(p);
+        state[StringName(name)] = p_target->get(StringName(name));
+    }
+
+    build_inspector(filtered_props, state, Variant::NIL);
 }
 
 } // namespace ideam::godot_ext

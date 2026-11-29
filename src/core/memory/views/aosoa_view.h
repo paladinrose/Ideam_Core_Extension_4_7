@@ -1,9 +1,12 @@
 #pragma once
 
+#include "../memory_common.h"
 #include "strategies.h"
 #include "../memory_grant_pod.h"
 #include "view_traits.h"
+#include <bit>
 #include <cstdint>
+#include <memory>
 #include <type_traits>
 #include <cassert>
 
@@ -14,7 +17,7 @@ namespace ideam::core {
  * Represents an "Array of Structures of Arrays" layout.
  * Optimized for SIMD kernels, balancing spatial locality with hardware alignment.
  * Access is strictly bound to the MemoryBufferSelectionPOD.
- * * [C++26 Enabled]: Utilizes Multidimensional Subscripts and [[assume]] attributes.
+ * * [C++26 Enabled]: Utilizes Multidimensional Subscripts, std::assume_aligned<64>, and [[assume]] attributes.
  */
 template<typename T, uint32_t LaneWidth = 8, IsMemoryStrategy Strategy = FlatStrategy>
 struct AOSOAView {
@@ -73,8 +76,23 @@ struct AOSOAView {
     }
 
     /**
+     * get_aligned_head
+     * Returns head_ptr annotated with 64-byte cache-line alignment so the compiler
+     * can emit aligned vector loads/stores without scalar alignment prologues.
+     */
+    #if defined(_MSC_VER)
+        [[msvc::forceinline]]
+    #else
+        [[gnu::always_inline]]
+    #endif
+    [[nodiscard]] inline T* get_aligned_head() const noexcept {
+        assert(is_aligned_to<SIMD_ALIGNMENT>(head_ptr) && "AOSOAView head_ptr must be 64-byte aligned!");
+        return std::assume_aligned<SIMD_ALIGNMENT>(head_ptr);
+    }
+
+    /**
      * get_lane
-     * Returns a pointer to the start of a SIMD lane.
+     * Returns a 64-byte-alignment-hinted pointer to the start of a SIMD lane.
      * C++26 Optimizer Hinting ensures zero-cost execution and maximizes autovectorization.
      */
     template<typename... Coords>
@@ -86,21 +104,22 @@ struct AOSOAView {
     inline T* get_lane(size_t p_lane_index, Coords... p_coords) const noexcept {
         const auto& part = grant->parts[grant_part_index];
         const auto& selection = part.selection;
+        T* IDEAM_RESTRICT aligned_head = get_aligned_head();
         T* base_ptr = nullptr;
         int64_t base_flat_idx = 0;
 
         // Resolve base and logical index via Strategy
         if constexpr (sizeof...(Coords) == 0) {
-            base_ptr = head_ptr;
+            base_ptr = aligned_head;
             base_flat_idx = 0;
         } else if constexpr (sizeof...(Coords) == 2 && Strategy::is_spatial) {
-            base_ptr = strategy.resolve_2d(head_ptr, p_coords..., part.element_stride);
+            base_ptr = strategy.resolve_2d(aligned_head, p_coords..., part.element_stride);
             base_flat_idx = strategy.get_index_2d(p_coords..., part.element_stride);
         } else if constexpr (sizeof...(Coords) == 3 && Strategy::is_spatial) {
-            base_ptr = strategy.resolve_3d(head_ptr, p_coords..., part.element_stride);
+            base_ptr = strategy.resolve_3d(aligned_head, p_coords..., part.element_stride);
             base_flat_idx = strategy.get_index_3d(p_coords..., part.element_stride);
         } else if constexpr (sizeof...(Coords) == 4 && Strategy::is_spatial) {
-            base_ptr = strategy.resolve_4d(head_ptr, p_coords..., part.element_stride);
+            base_ptr = strategy.resolve_4d(aligned_head, p_coords..., part.element_stride);
             base_flat_idx = strategy.get_index_4d(p_coords..., part.element_stride);
         } else {
             static_assert(sizeof...(Coords) < 0, "Invalid coordinates provided to get_lane for this Strategy!");
@@ -117,6 +136,56 @@ struct AOSOAView {
         #endif
 
         return base_ptr + (p_lane_index * LaneWidth);
+    }
+
+    /**
+     * get_lane_unchecked
+     * Zero-branch SIMD lane pointer for use inside hoisted RANGE or full-word DENSE loops
+     * where selection validity has already been established outside the inner loop.
+     */
+    #if defined(_MSC_VER)
+        [[msvc::forceinline]]
+    #else
+        [[gnu::always_inline]]
+    #endif
+    [[nodiscard]] inline T* get_lane_unchecked(size_t p_lane_index) const noexcept {
+        return get_aligned_head() + (p_lane_index * LaneWidth);
+    }
+
+    /**
+     * for_each_selected_simd
+     * Hoists SelectionMode dispatch outside hot loops so RANGE and full 64-bit DENSE words
+     * execute pure contiguous pointer loops over std::assume_aligned<64>(head_ptr), while
+     * partial DENSE words (via std::countr_zero) and SPARSE selections route to the scalar path.
+     *
+     *   p_contiguous_fn(T* IDEAM_RESTRICT p_slice_ptr, int64_t p_start_index, int64_t p_count)
+     *   p_scalar_fn(T* IDEAM_RESTRICT p_base_ptr, int64_t p_element_index)
+     */
+    template <typename FnContiguous, typename FnScalar>
+    #if defined(_MSC_VER)
+        [[msvc::forceinline]]
+    #else
+        [[gnu::always_inline]]
+    #endif
+    inline void for_each_selected_simd(FnContiguous&& p_contiguous_fn, FnScalar&& p_scalar_fn) const noexcept {
+        static_assert(!Strategy::is_spatial, "for_each_selected_simd is only valid for linear strategies.");
+        if (!grant || !head_ptr) return;
+
+        const auto& part = grant->parts[grant_part_index];
+        const int64_t max_elements = static_cast<int64_t>(part.capacity_bytes / sizeof(T));
+        T* IDEAM_RESTRICT base = is_aligned_to<SIMD_ALIGNMENT>(head_ptr)
+            ? std::assume_aligned<SIMD_ALIGNMENT>(head_ptr)
+            : head_ptr;
+
+        part.selection.for_each_selected(
+            max_elements,
+            [&](int64_t p_start, int64_t p_count) noexcept {
+                p_contiguous_fn(base + p_start, p_start, p_count);
+            },
+            [&](int64_t p_index) noexcept {
+                p_scalar_fn(base, p_index);
+            }
+        );
     }
 
     /**

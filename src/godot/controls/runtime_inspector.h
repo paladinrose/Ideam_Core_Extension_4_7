@@ -16,6 +16,8 @@
 #include <godot_cpp/classes/resource_loader.hpp>
 #include <godot_cpp/classes/image.hpp>
 #include <godot_cpp/classes/texture2d.hpp>
+#include <godot_cpp/core/object_id.hpp>
+#include "../utilities/ideam_undo_redo.h"
 
 namespace ideam::godot_ext {
 
@@ -29,6 +31,8 @@ private:
     
     // Internal state cache to handle deep mutations (like Arrays of Structs)
     godot::Dictionary cached_state;
+    godot::ObjectID inspected_object_id_;
+    godot::Ref<IdeamUndoRedo> undo_redo_;
 
 protected:
     static void _bind_methods();
@@ -85,6 +89,12 @@ public:
      * @param p_resolved_t The Variant::Type that "T" currently represents based on node configuration
      */
     void build_inspector(const godot::Array& p_properties, const godot::Dictionary& p_state, godot::Variant::Type p_resolved_t);
+
+    /**
+     * Introspects any Godot Object/Node via get_property_list() and builds an editable
+     * trans-environment inspector (committing mutations through IdeamUndoRedo when provided).
+     */
+    void inspect_object(godot::Object* p_target, const godot::Ref<IdeamUndoRedo>& p_undo_redo = godot::Ref<IdeamUndoRedo>());
 };
 
 } // namespace ideam::godot_ext

@@ -1,4 +1,7 @@
 #include "task_graph_edit.h"
+#include "../tools/tool_registry.h"
+#include "../tools/domain/domain_tool_interface.h"
+#include "../memory/memory_buffer_resource.h"
 #include "task_graph_resource.h"
 #include "metadata_task_resource.h"
 #include "query_task_resource.h"
@@ -37,6 +40,12 @@ void TaskGraphEdit::_bind_methods() {
     BIND_ENUM_CONSTANT(MENU_AXIS_FIRST);
     BIND_ENUM_CONSTANT(MENU_DOMAIN_FIRST);
     BIND_ENUM_CONSTANT(MENU_HYBRID_AUTO);
+
+    ClassDB::bind_method(D_METHOD("run_static_lints"), &TaskGraphEdit::run_static_lints);
+    ClassDB::bind_method(D_METHOD("clear_lint_highlights"), &TaskGraphEdit::clear_lint_highlights);
+    ClassDB::bind_method(D_METHOD("request_help"), &TaskGraphEdit::request_help);
+
+    ADD_SIGNAL(MethodInfo("graph_lints_updated", PropertyInfo(Variant::ARRAY, "lints")));
 }
 
 TaskGraphEdit::TaskGraphEdit() {
@@ -47,6 +56,8 @@ TaskGraphEdit::~TaskGraphEdit() {
 
 void TaskGraphEdit::_ready() {
     MemoryGraphEdit::_ready();
+    domain_tool::stamp_ui_selector(this, "tasks.graph_edit.canvas");
+    domain_tool::attach_help_topic(this, "TaskGraphEditor");
     // Removed the manual popup disconnect/reconnect logic since we now hook the sub-menus
     // directly into the parent's native _popup_select.
 }
@@ -664,6 +675,146 @@ void TaskGraphEdit::_on_node_delete_requested(const godot::StringName& p_node_na
     if (current_blueprint.is_null()) return;
 
     current_blueprint->action_remove_node(p_node_name);
+}
+
+void TaskGraphEdit::clear_lint_highlights() {
+    for (int i = 0; i < get_child_count(); ++i) {
+        GraphNode* gnode = Object::cast_to<GraphNode>(get_child(i));
+        if (gnode) {
+            gnode->set_self_modulate(Color(1.0f, 1.0f, 1.0f, 1.0f));
+        }
+    }
+}
+
+godot::Array TaskGraphEdit::run_static_lints() {
+    Array lints;
+    clear_lint_highlights();
+    if (current_blueprint.is_null()) {
+        emit_signal("graph_lints_updated", lints);
+        return lints;
+    }
+
+    auto flag_node = [&](const StringName& p_node_name, const String& p_code, const String& p_severity, const String& p_message) {
+        Dictionary item;
+        item["node_name"] = p_node_name;
+        item["code"] = p_code;
+        item["severity"] = p_severity;
+        item["message"] = p_message;
+        lints.push_back(item);
+
+        if (Node* n = get_node_or_null(NodePath(p_node_name))) {
+            if (GraphNode* gnode = Object::cast_to<GraphNode>(n)) {
+                gnode->set_self_modulate(Color(1.0f, 0.82f, 0.45f, 1.0f));
+                String existing = gnode->get_tooltip_text();
+                String tag = String("[Lint: ") + p_code + "] " + p_message;
+                gnode->set_tooltip_text(existing.is_empty() ? tag : (existing + "\n" + tag));
+            }
+        }
+    };
+
+    // Index TaskResource payloads by node name
+    HashMap<StringName, Ref<TaskResource>> task_map;
+    TypedArray<Ref<IdeamGraphNodeResource>> nodes = current_blueprint->get_nodes();
+    for (int i = 0; i < nodes.size(); ++i) {
+        Ref<TaskResource> tr = nodes[i];
+        if (tr.is_valid()) {
+            task_map[tr->get_node_name()] = tr;
+        }
+    }
+
+    // --- Lint 1 & 2: Execution-Wave Topology Analysis ---
+    Array waves = current_blueprint->get_execution_waves();
+    int consecutive_single_waves = 0;
+    Array single_chain_nodes;
+
+    for (int w = 0; w < waves.size(); ++w) {
+        Array wave_nodes = waves[w];
+        if (wave_nodes.size() == 1) {
+            consecutive_single_waves++;
+            single_chain_nodes.push_back(wave_nodes[0]);
+        } else {
+            if (consecutive_single_waves >= 4) {
+                for (int k = 0; k < single_chain_nodes.size(); ++k) {
+                    flag_node(
+                        StringName(single_chain_nodes[k]),
+                        "underutilized_cores",
+                        "warning",
+                        "Part of a long sequential chain of 1-node waves; break unneeded edges so WorkerThreadPool can parallelize."
+                    );
+                }
+            }
+            consecutive_single_waves = 0;
+            single_chain_nodes.clear();
+        }
+
+        // Lint 1: Main-Thread Bottleneck (GODOT_REFLECTION inside a multi-node parallel wave)
+        if (wave_nodes.size() > 1) {
+            for (int j = 0; j < wave_nodes.size(); ++j) {
+                StringName nname = wave_nodes[j];
+                if (task_map.has(nname) && task_map[nname]->get_task_type() == static_cast<int>(core::TaskTypeDOD::GODOT_REFLECTION)) {
+                    flag_node(
+                        nname,
+                        "main_thread_bottleneck",
+                        "warning",
+                        "GODOT_REFLECTION node sits in a multi-node parallel wave; SceneTree calls run on the calling thread and can stall wave completion."
+                    );
+                }
+            }
+        }
+    }
+
+    if (consecutive_single_waves >= 4) {
+        for (int k = 0; k < single_chain_nodes.size(); ++k) {
+            flag_node(
+                StringName(single_chain_nodes[k]),
+                "underutilized_cores",
+                "warning",
+                "Part of a long sequential chain of 1-node waves; break unneeded edges so WorkerThreadPool can parallelize."
+            );
+        }
+    }
+
+    // --- Lint 3: SIMD Mismatch (AOS layout or SPARSE selection feeding a TransformTaskResource) ---
+    Ref<MemoryManagerResource> mgr = current_blueprint->get_memory_manager();
+    TypedArray<MemoryBufferResource> schemas = mgr.is_valid() ? mgr->get_buffer_schemas() : TypedArray<MemoryBufferResource>();
+
+    for (int i = 0; i < nodes.size(); ++i) {
+        Ref<TransformTaskResource> ttr = nodes[i];
+        if (ttr.is_null()) continue;
+
+        Dictionary props = ttr->get_task_properties();
+        int target_buf = -1;
+        if (props.has("target_buffer_id")) target_buf = static_cast<int>(props["target_buffer_id"]);
+        else if (props.has("position_buffer_id")) target_buf = static_cast<int>(props["position_buffer_id"]);
+        else if (props.has("buffer_id")) target_buf = static_cast<int>(props["buffer_id"]);
+
+        if (target_buf >= 0 && target_buf < schemas.size()) {
+            Ref<MemoryBufferResource> buf_res = schemas[target_buf];
+            if (buf_res.is_valid()) {
+                const bool is_aos = (buf_res->get_layout_type() == static_cast<int>(core::BufferLayoutType::AOS));
+                const bool is_sparse = (buf_res->get_enable_shadowing() && buf_res->get_selection_mode() == static_cast<int>(core::SelectionMode::SPARSE));
+                if (is_aos || is_sparse) {
+                    flag_node(
+                        ttr->get_node_name(),
+                        "simd_mismatch",
+                        "info",
+                        "Transform kernel reads an AOS layout or SPARSE selection; switch to SOA/TILED_SOA with RANGE/DENSE selection for 256-bit AVX2/FMA vectorization."
+                    );
+                }
+            }
+        }
+    }
+
+    emit_signal("graph_lints_updated", lints);
+    return lints;
+}
+
+void TaskGraphEdit::request_help() {
+    Dictionary ctx;
+    if (current_blueprint.is_valid()) {
+        ctx["resource_path"] = current_blueprint->get_path();
+    }
+    ToolRegistry::get_singleton().dispatch_help_request("TaskGraphEditor", "tasks.graph_edit.canvas", ctx);
 }
 
 } // namespace ideam::godot_ext

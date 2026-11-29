@@ -48,6 +48,8 @@ private:
     bool xr_is_started = false;
     bool xr_is_focussed = false;
     bool pause_games_on_xr_focus_lost = true;
+    bool pending_immersive_after_editor_handoff = false;
+    bool vr_debugger_capture_registered = false;
 
     // Internal deferred startup & OpenXR signal callbacks
     void _on_process_frame_startup();
@@ -56,6 +58,8 @@ private:
     void _on_openxr_focused_state();
     void _on_openxr_session_stopping();
     void _on_openxr_pose_recentered();
+    void _notify_editor_xr_state(bool p_is_immersive);
+    bool _on_debugger_vr_message(const godot::String& p_message, const godot::Array& p_data);
 
 public:
     GameHub();

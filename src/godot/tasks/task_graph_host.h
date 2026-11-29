@@ -19,6 +19,7 @@ protected:
     godot::Ref<TaskGraphResource> graph_resource;
     bool is_shared = false;
     godot::NodePath shared_host_path;
+    bool parallel_execution = true;
 
     // --- Runtime DOD Backend ---
     std::shared_ptr<core::MemoryManagerDOD> active_manager;
@@ -31,9 +32,13 @@ protected:
     void _setup_isolated();
     void _setup_shared();
 
+    // Zero-allocation WorkerThreadPool dispatch bridge callback
+    void _bind_worker_dispatch();
+    void _dispatch_wave_element(int32_t p_element_index);
+
 public:
     TaskGraphHost() = default;
-    virtual ~TaskGraphHost() override = default;
+    virtual ~TaskGraphHost() override;
 
     // --- Property Getters/Setters ---
     void set_graph_resource(const godot::Ref<TaskGraphResource>& p_resource);
@@ -44,6 +49,9 @@ public:
 
     void set_shared_host_path(const godot::NodePath& p_path);
     godot::NodePath get_shared_host_path() const;
+
+    void set_parallel_execution(bool p_enabled);
+    bool get_parallel_execution() const;
 
     /**
      * @brief Consolidated setup method. Routes to Isolated or Shared execution 
@@ -61,6 +69,10 @@ public:
      * @brief Returns true if this host has mathematically valid memory and a compiled graph.
      */
     bool is_ready() const;
+
+    // --- Wave Telemetry (Phase 4) ---
+    godot::TypedArray<godot::Dictionary> get_wave_telemetry() const;
+    godot::Dictionary get_last_tick_telemetry() const;
 
     // --- C++ Internal Accessors ---
     std::shared_ptr<core::MemoryManagerDOD> get_active_manager() const { return active_manager; }

@@ -257,6 +257,18 @@ public:
      * Returns true if the event was consumed by a gizmo handle or shortcut.
      */
     bool handle_input_event(const godot::Ref<godot::InputEvent> &p_event);
+
+    /**
+     * Trans-environment 3D world-ray entry point for VR controllers (Stage 3).
+     * Returns true if the ray hovered, dragged, or committed a gizmo handle.
+     */
+    bool handle_spatial_ray(
+        const godot::Vector3 &p_ray_origin,
+        const godot::Vector3 &p_ray_dir,
+        bool p_trigger_pressed,
+        bool p_trigger_just_pressed,
+        bool p_trigger_just_released
+    );
 };
 
 } // namespace ideam::godot_ext

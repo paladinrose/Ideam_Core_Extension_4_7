@@ -1,4 +1,5 @@
 #include "memory_ribbon.h"
+#include "../tools/domain/domain_tool_interface.h"
 
 #include <godot_cpp/core/class_db.hpp>
 #include <godot_cpp/variant/callable.hpp>
@@ -70,6 +71,8 @@ void MemoryRibbon::_bind_methods() {
 }
 
 MemoryRibbon::MemoryRibbon() {
+    domain_tool::stamp_ui_selector(this, "memory.profiler.ribbon");
+    domain_tool::attach_help_topic(this, "MemoryProfiler");
     set_vertical(false);
     set_h_size_flags(SIZE_EXPAND_FILL);
     set_v_size_flags(SIZE_EXPAND_FILL);
@@ -282,6 +285,62 @@ void MemoryRibbon::_build_ribbon() {
         block->connect("tooltip_requested", Callable(this, "_on_non_buffer_block_tooltip_requested"));
 
         add_child(block);
+    }
+
+    // 4. Map Reclaimed Free-Block Gaps & Tail Headroom (Phase 4 Sub-Allocator Telemetry)
+    if (memory_manager->is_initialized()) {
+        std::shared_ptr<core::MemoryManagerDOD> backend = memory_manager->get_backend();
+        if (backend) {
+            const std::vector<core::FreeBlock> free_blocks = backend->get_free_blocks();
+            for (size_t i = 0; i < free_blocks.size(); ++i) {
+                const core::FreeBlock& fb = free_blocks[i];
+                if (fb.size == 0) continue;
+
+                MemoryRibbonButton* gap = memnew(MemoryRibbonButton);
+                gap->set_block_type(BLOCK_FREE);
+                gap->set_index(static_cast<int>(i));
+                const float kb = static_cast<float>(fb.size) / 1024.0f;
+                gap->set_text(String("Free Gap (") + String::num(kb, 1) + " KB)");
+                gap->set_theme_type_variation("FreeBlockGap");
+                gap->set_self_modulate(Color(0.55f, 0.58f, 0.64f, 0.65f));
+                gap->set_h_size_flags(SIZE_EXPAND_FILL);
+                gap->set_v_size_flags(SIZE_EXPAND_FILL);
+                gap->set_tooltip_text(
+                    String("Reclaimed Free Block #") + String::num_int64(static_cast<int64_t>(i)) +
+                    "
+Offset: " + String::num_int64(static_cast<int64_t>(fb.offset)) + " B" +
+                    "
+Size: " + String::num(kb, 2) + " KB (available for best-fit reuse)"
+                );
+
+                float proportion = static_cast<float>(fb.size) / total_bytes;
+                gap->set_stretch_ratio(MIN_STRETCH_RATIO * 0.5f + proportion);
+                gap->connect("block_selected", Callable(this, "_on_non_buffer_block_selected"));
+                add_child(gap);
+            }
+
+            const core::MemoryBudgetStats stats = backend->get_budget_stats();
+            if (stats.master_capacity > stats.master_used) {
+                const size_t tail_slack = stats.master_capacity - stats.master_used;
+                MemoryRibbonButton* slack = memnew(MemoryRibbonButton);
+                slack->set_block_type(BLOCK_FREE);
+                slack->set_index(-1);
+                const float slack_kb = static_cast<float>(tail_slack) / 1024.0f;
+                slack->set_text(String("Slack Headroom (") + String::num(slack_kb, 1) + " KB)");
+                slack->set_theme_type_variation("FreeBlockGap");
+                slack->set_self_modulate(Color(0.42f, 0.62f, 0.52f, 0.55f));
+                slack->set_h_size_flags(SIZE_EXPAND_FILL);
+                slack->set_v_size_flags(SIZE_EXPAND_FILL);
+                slack->set_tooltip_text(
+                    String("Dedicated Tail Slack Headroom
+Size: ") + String::num(slack_kb, 2) +
+                    " KB (zero-rebase Case C relocation buffer)"
+                );
+                float proportion = static_cast<float>(tail_slack) / total_bytes;
+                slack->set_stretch_ratio(MIN_STRETCH_RATIO * 0.5f + proportion);
+                add_child(slack);
+            }
+        }
     }
 }
 

@@ -6,6 +6,8 @@
 #include <cstring>
 #include <algorithm>
 #include <cassert>
+#include <cmath>
+#include <limits>
 
 namespace ideam::core {
 
@@ -38,6 +40,8 @@ MemoryManagerDOD::MemoryManagerDOD(size_t p_initial_capacity, size_t p_initial_t
     buffers.reserve(1024);
     buffer_gpu_rids.reserve(1024);
     buffer_dirty_flags.reserve(1024);
+    buffer_scaling_policies.reserve(1024);
+    free_blocks.reserve(256);
     id_to_index.reserve(1024);
     data_to_shadow_map.reserve(1024);
     active_write_masks.reserve(1024);
@@ -135,17 +139,123 @@ void MemoryManagerDOD::ensure_transient_capacity(size_t p_required_capacity) {
     transient_used.store(0, std::memory_order_relaxed);
 }
 
+void MemoryManagerDOD::_insert_free_block_unlocked(size_t p_offset, size_t p_size) {
+    if (p_size == 0) return;
+
+    auto it = std::lower_bound(
+        free_blocks.begin(),
+        free_blocks.end(),
+        p_offset,
+        [](const FreeBlock& a, size_t off) { return a.offset < off; }
+    );
+    it = free_blocks.insert(it, FreeBlock{ p_offset, p_size });
+
+    // Coalesce with previous neighbor
+    if (it != free_blocks.begin()) {
+        auto prev = std::prev(it);
+        if (prev->offset + prev->size == it->offset) {
+            prev->size += it->size;
+            it = free_blocks.erase(it);
+            it = prev;
+        }
+    }
+
+    // Coalesce with next neighbor
+    auto next = std::next(it);
+    if (next != free_blocks.end() && it->offset + it->size == next->offset) {
+        it->size += next->size;
+        free_blocks.erase(next);
+    }
+
+    // Tail trim: automatically reclaim contiguous tail headroom into master_used
+    while (!free_blocks.empty() && free_blocks.back().offset + free_blocks.back().size == master_used) {
+        master_used -= free_blocks.back().size;
+        free_blocks.pop_back();
+    }
+}
+
+bool MemoryManagerDOD::_try_allocate_from_free_blocks_unlocked(size_t p_size_bytes, uint32_t p_alignment, size_t& r_out_offset) {
+    if (free_blocks.empty() || p_size_bytes == 0) return false;
+
+    const size_t align = (p_alignment > 0) ? p_alignment : 64;
+    size_t best_idx = free_blocks.size();
+    size_t best_size = std::numeric_limits<size_t>::max();
+    size_t best_aligned_offset = 0;
+
+    for (size_t i = 0; i < free_blocks.size(); ++i) {
+        const FreeBlock& fb = free_blocks[i];
+        const size_t aligned_off = MemoryUtilities::align_to(fb.offset, align);
+        const size_t fb_end = fb.offset + fb.size;
+        if (aligned_off <= fb_end && p_size_bytes <= (fb_end - aligned_off)) {
+            if (fb.size < best_size) {
+                best_size = fb.size;
+                best_idx = i;
+                best_aligned_offset = aligned_off;
+            }
+        }
+    }
+
+    if (best_idx == free_blocks.size()) return false;
+
+    const FreeBlock chosen = free_blocks[best_idx];
+    free_blocks.erase(free_blocks.begin() + static_cast<ptrdiff_t>(best_idx));
+
+    const size_t lead_gap = best_aligned_offset - chosen.offset;
+    const size_t tail_start = best_aligned_offset + p_size_bytes;
+    const size_t tail_rem = (chosen.offset + chosen.size) - tail_start;
+
+    if (lead_gap > 0) {
+        _insert_free_block_unlocked(chosen.offset, lead_gap);
+    }
+    if (tail_rem > 0) {
+        _insert_free_block_unlocked(tail_start, tail_rem);
+    }
+
+    std::memset(master_block_ptr + best_aligned_offset, 0, p_size_bytes);
+    r_out_offset = best_aligned_offset;
+    return true;
+}
+
+bool MemoryManagerDOD::_try_allocate_slice_no_rebase_unlocked(size_t p_size_bytes, uint32_t p_alignment, size_t& r_out_offset) {
+    // 1. Best-fit scan over reclaimed free_blocks
+    if (_try_allocate_from_free_blocks_unlocked(p_size_bytes, p_alignment, r_out_offset)) {
+        return true;
+    }
+
+    // 2. Bump into dedicated tail slack headroom without rebasing
+    const size_t align = (p_alignment > 0) ? p_alignment : 64;
+    const size_t aligned_off = MemoryUtilities::align_to(master_used, align);
+    if (aligned_off + p_size_bytes <= master_capacity) {
+        const size_t pad = aligned_off - master_used;
+        if (pad > 0) {
+            _insert_free_block_unlocked(master_used, pad);
+        }
+        master_used = aligned_off + p_size_bytes;
+        std::memset(master_block_ptr + aligned_off, 0, p_size_bytes);
+        r_out_offset = aligned_off;
+        return true;
+    }
+    return false;
+}
+
 uint32_t MemoryManagerDOD::create_buffer(BufferLayoutType p_layout, size_t p_size_bytes, uint32_t p_alignment) {
     std::unique_lock<std::shared_mutex> lock(manager_rw_lock);
 
-    size_t padding = MemoryUtilities::align_to(master_used, p_alignment) - master_used;
-    if (master_used + padding + p_size_bytes > master_capacity) {
-        size_t needed = master_used + padding + p_size_bytes;
-        size_t new_cap = std::max(master_capacity * 2, MemoryUtilities::align_to(needed, 4096));
+    const uint32_t align = (p_alignment > 0) ? p_alignment : 64;
+    size_t alloc_offset = 0;
+
+    if (!_try_allocate_slice_no_rebase_unlocked(p_size_bytes, align, alloc_offset)) {
+        const size_t aligned_tail = MemoryUtilities::align_to(master_used, align);
+        const size_t needed = aligned_tail + p_size_bytes;
+        const size_t with_headroom = needed + static_cast<size_t>(static_cast<double>(needed) * headroom_ratio);
+        const size_t new_cap = std::max(master_capacity * 2, MemoryUtilities::align_to(with_headroom, 4096));
         _rebase_master_block_unlocked(new_cap);
+
+        const bool ok = _try_allocate_slice_no_rebase_unlocked(p_size_bytes, align, alloc_offset);
+        assert(ok && "Allocation must succeed immediately after master block rebase!");
+        (void)ok;
     }
 
-    master_used += padding;
     uint32_t id = static_cast<uint32_t>(buffers.size()) + 1;
 
     MemoryBufferPOD buf{};
@@ -153,9 +263,9 @@ uint32_t MemoryManagerDOD::create_buffer(BufferLayoutType p_layout, size_t p_siz
     buf.version = 1;
     buf.layout_type = p_layout;
     buf.master_block_ptr = master_block_ptr;
-    buf.memory_offset = master_used;
+    buf.memory_offset = alloc_offset;
     buf.capacity_bytes = p_size_bytes;
-    buf.alignment_requirement = p_alignment;
+    buf.alignment_requirement = align;
     buf.lifecycle = BufferLifecycleState::IDLE;
 
     if (p_layout == BufferLayoutType::RING) {
@@ -167,7 +277,16 @@ uint32_t MemoryManagerDOD::create_buffer(BufferLayoutType p_layout, size_t p_siz
     uint32_t internal_idx = static_cast<uint32_t>(buffers.size());
     buffers.push_back(buf);
     buffer_gpu_rids.push_back(godot::RID());
-    buffer_dirty_flags.push_back(0); 
+    buffer_dirty_flags.push_back(0);
+    buffer_scaling_policies.push_back(BufferScalingPolicy{
+        MemoryScalingTier::FIXED_CRITICAL,
+        128,
+        0,
+        align,
+        p_size_bytes,
+        p_size_bytes,
+        0
+    });
     
     if (id >= id_to_index.size()) id_to_index.resize(id + 1, 0xFFFFFFFF);
     id_to_index[id] = internal_idx;
@@ -177,8 +296,449 @@ uint32_t MemoryManagerDOD::create_buffer(BufferLayoutType p_layout, size_t p_siz
         global_unclaimed_masks.resize(id + 1);
     }
 
-    master_used += p_size_bytes;
     return id;
+}
+
+bool MemoryManagerDOD::_free_buffer_unlocked(uint32_t p_id) {
+    if (p_id == INVALID_ID || p_id == system_command_ring_id) return false;
+    if (p_id >= id_to_index.size() || id_to_index[p_id] == INVALID_ID) return false;
+
+    const uint32_t idx = id_to_index[p_id];
+    MemoryBufferPOD& buf = buffers[idx];
+
+    if (rd && buffer_gpu_rids[idx].is_valid()) {
+        rd->free_rid(buffer_gpu_rids[idx]);
+        buffer_gpu_rids[idx] = godot::RID();
+    }
+
+    if (buf.layout_type == BufferLayoutType::PAGED && buf.extra.paged.table_ptr) {
+        std::free(buf.extra.paged.table_ptr);
+        buf.extra.paged.table_ptr = nullptr;
+        buf.extra.paged.page_count = 0;
+    }
+
+    const size_t freed_offset = buf.memory_offset;
+    const size_t freed_size = buf.capacity_bytes;
+
+    id_to_index[p_id] = INVALID_ID;
+    buf.capacity_bytes = 0;
+    buf.used_bytes = 0;
+    buf.lifecycle = BufferLifecycleState::IDLE;
+    buf.version++;
+    buffer_dirty_flags[idx] = 0;
+
+    _insert_free_block_unlocked(freed_offset, freed_size);
+
+    if (p_id < data_to_shadow_map.size() && data_to_shadow_map[p_id] != INVALID_ID) {
+        const uint32_t shadow_id = data_to_shadow_map[p_id];
+        data_to_shadow_map[p_id] = INVALID_ID;
+        _free_buffer_unlocked(shadow_id);
+    }
+
+    return true;
+}
+
+bool MemoryManagerDOD::free_buffer(uint32_t p_id) {
+    std::unique_lock<std::shared_mutex> lock(manager_rw_lock);
+    return _free_buffer_unlocked(p_id);
+}
+
+bool MemoryManagerDOD::_resize_buffer_unlocked(uint32_t p_id, size_t p_new_size_bytes) {
+    if (p_id == INVALID_ID || p_id == system_command_ring_id) return false;
+    if (p_id >= id_to_index.size() || id_to_index[p_id] == INVALID_ID) return false;
+
+    const uint32_t idx = id_to_index[p_id];
+    MemoryBufferPOD& buf = buffers[idx];
+    if (buf.lifecycle == BufferLifecycleState::LOCKED) return false;
+    if (p_new_size_bytes == buf.capacity_bytes) return true;
+    if (p_new_size_bytes == 0) return _free_buffer_unlocked(p_id);
+
+    auto invalidate_gpu_rid = [&]() {
+        if (rd && buffer_gpu_rids[idx].is_valid()) {
+            rd->free_rid(buffer_gpu_rids[idx]);
+            buffer_gpu_rids[idx] = godot::RID();
+        }
+        buffer_dirty_flags[idx] |= 0x1;
+    };
+
+    auto update_element_bounds = [&](MemoryBufferPOD& r_buf) {
+        if (r_buf.used_bytes > r_buf.capacity_bytes) {
+            r_buf.used_bytes = r_buf.capacity_bytes;
+        }
+        if (r_buf.element_stride > 0) {
+            r_buf.max_elements = static_cast<int64_t>(r_buf.capacity_bytes / r_buf.element_stride);
+            if (r_buf.current_count > r_buf.max_elements) {
+                r_buf.current_count = r_buf.max_elements;
+            }
+        }
+    };
+
+    const size_t old_offset = buf.memory_offset;
+    const size_t old_cap = buf.capacity_bytes;
+
+    // --- Case A: Shrink (Zero memcpy, zero global invalidation) ---
+    if (p_new_size_bytes < old_cap) {
+        const size_t reclaimed = old_cap - p_new_size_bytes;
+        buf.capacity_bytes = p_new_size_bytes;
+        update_element_bounds(buf);
+        _insert_free_block_unlocked(old_offset + p_new_size_bytes, reclaimed);
+        invalidate_gpu_rid();
+        buf.version++;
+        return true;
+    }
+
+    const size_t extra = p_new_size_bytes - old_cap;
+    const size_t buf_end = old_offset + old_cap;
+
+    // --- Case B: In-Place Grow (Zero memcpy, zero global invalidation) ---
+    if (buf_end == master_used && master_used + extra <= master_capacity) {
+        std::memset(master_block_ptr + buf_end, 0, extra);
+        master_used += extra;
+        buf.capacity_bytes = p_new_size_bytes;
+        update_element_bounds(buf);
+        invalidate_gpu_rid();
+        buf.version++;
+        return true;
+    }
+
+    for (size_t i = 0; i < free_blocks.size(); ++i) {
+        if (free_blocks[i].offset == buf_end && free_blocks[i].size >= extra) {
+            if (free_blocks[i].size == extra) {
+                free_blocks.erase(free_blocks.begin() + static_cast<ptrdiff_t>(i));
+            } else {
+                free_blocks[i].offset += extra;
+                free_blocks[i].size -= extra;
+            }
+            std::memset(master_block_ptr + buf_end, 0, extra);
+            buf.capacity_bytes = p_new_size_bytes;
+            update_element_bounds(buf);
+            invalidate_gpu_rid();
+            buf.version++;
+            return true;
+        }
+    }
+
+    // --- Case C: Localized Relocate (Best-fit free_blocks or slack headroom, NO global rebase) ---
+    const uint32_t align = (buf.alignment_requirement > 0) ? static_cast<uint32_t>(buf.alignment_requirement) : 64;
+    size_t new_offset = 0;
+    if (_try_allocate_slice_no_rebase_unlocked(p_new_size_bytes, align, new_offset)) {
+        std::memcpy(master_block_ptr + new_offset, master_block_ptr + old_offset, old_cap);
+        _insert_free_block_unlocked(old_offset, old_cap);
+        buf.memory_offset = new_offset;
+        buf.capacity_bytes = p_new_size_bytes;
+        update_element_bounds(buf);
+        invalidate_gpu_rid();
+        buf.version++;
+        return true;
+    }
+
+    // --- Case D: Global Rebase Fallback ---
+    const size_t aligned_tail = MemoryUtilities::align_to(master_used, align);
+    const size_t needed = aligned_tail + p_new_size_bytes;
+    const size_t with_headroom = needed + static_cast<size_t>(static_cast<double>(needed) * headroom_ratio);
+    const size_t new_cap = std::max(master_capacity * 2, MemoryUtilities::align_to(with_headroom, 4096));
+    _rebase_master_block_unlocked(new_cap);
+
+    MemoryBufferPOD& rebased_buf = buffers[idx];
+    const bool ok = _try_allocate_slice_no_rebase_unlocked(p_new_size_bytes, align, new_offset);
+    if (!ok) return false;
+
+    std::memcpy(master_block_ptr + new_offset, master_block_ptr + old_offset, old_cap);
+    _insert_free_block_unlocked(old_offset, old_cap);
+    rebased_buf.memory_offset = new_offset;
+    rebased_buf.capacity_bytes = p_new_size_bytes;
+    update_element_bounds(rebased_buf);
+    invalidate_gpu_rid();
+    rebased_buf.version++;
+    return true;
+}
+
+bool MemoryManagerDOD::resize_buffer(uint32_t p_id, size_t p_new_size_bytes) {
+    std::unique_lock<std::shared_mutex> lock(manager_rw_lock);
+    return _resize_buffer_unlocked(p_id, p_new_size_bytes);
+}
+
+size_t MemoryManagerDOD::_compact_step_unlocked(size_t p_max_bytes_budget) {
+    if (free_blocks.empty() || p_max_bytes_budget == 0) return 0;
+
+    size_t bytes_moved = 0;
+
+    while (!free_blocks.empty() && bytes_moved < p_max_bytes_budget) {
+        const FreeBlock fb = free_blocks.front();
+        const size_t fb_end = fb.offset + fb.size;
+
+        // Find the live, movable buffer sitting immediately after fb
+        uint32_t best_buf_idx = INVALID_ID;
+        size_t best_buf_offset = std::numeric_limits<size_t>::max();
+
+        for (uint32_t i = 0; i < buffers.size(); ++i) {
+            const MemoryBufferPOD& b = buffers[i];
+            if (b.buffer_id >= id_to_index.size() || id_to_index[b.buffer_id] != i) continue;
+            if (b.capacity_bytes == 0 || b.lifecycle == BufferLifecycleState::LOCKED) continue;
+            if (b.layout_type == BufferLayoutType::PAGED) continue;
+            if (b.memory_offset >= fb_end && b.memory_offset < best_buf_offset) {
+                best_buf_offset = b.memory_offset;
+                best_buf_idx = i;
+            }
+        }
+
+        if (best_buf_idx == INVALID_ID) break;
+
+        MemoryBufferPOD& b = buffers[best_buf_idx];
+        const size_t align = (b.alignment_requirement > 0) ? b.alignment_requirement : 64;
+        const size_t dst_offset = MemoryUtilities::align_to(fb.offset, align);
+
+        if (dst_offset >= b.memory_offset) {
+            // Alignment prevents sliding into this gap; stop compaction step cleanly
+            break;
+        }
+        if (bytes_moved > 0 && b.capacity_bytes > (p_max_bytes_budget - bytes_moved)) {
+            break;
+        }
+
+        const size_t old_offset = b.memory_offset;
+        const size_t cap = b.capacity_bytes;
+
+        // Remove the leading free block before shifting and re-inserting vacated space
+        free_blocks.erase(free_blocks.begin());
+        const size_t lead_gap = dst_offset - fb.offset;
+        if (lead_gap > 0) {
+            _insert_free_block_unlocked(fb.offset, lead_gap);
+        }
+
+        std::memmove(master_block_ptr + dst_offset, master_block_ptr + old_offset, cap);
+        b.memory_offset = dst_offset;
+        b.version++;
+        buffer_dirty_flags[best_buf_idx] |= 0x1;
+
+        // Reclaim the vacated range between end of moved buffer and old end
+        const size_t new_end = dst_offset + cap;
+        const size_t old_end = old_offset + cap;
+        if (old_end > new_end) {
+            // Note: fb_end <= old_offset, so [fb_end, old_offset) may be other buffers or gaps;
+            // only [std::max(new_end, old_offset), old_end) + any unused tail of fb is guaranteed free.
+            if (new_end < fb_end) {
+                _insert_free_block_unlocked(new_end, fb_end - new_end);
+                _insert_free_block_unlocked(old_offset, cap);
+            } else {
+                const size_t reclaimed_start = std::max(new_end, old_offset);
+                _insert_free_block_unlocked(reclaimed_start, old_end - reclaimed_start);
+            }
+        }
+
+        bytes_moved += cap;
+    }
+
+    return bytes_moved;
+}
+
+size_t MemoryManagerDOD::compact_step(size_t p_max_bytes_budget) {
+    std::unique_lock<std::shared_mutex> lock(manager_rw_lock);
+    return _compact_step_unlocked(p_max_bytes_budget);
+}
+
+void MemoryManagerDOD::_reallocate_master_block_exact_unlocked(size_t p_new_capacity) {
+    if (p_new_capacity < master_used || p_new_capacity == master_capacity) return;
+
+#if defined(_MSC_VER)
+    uint8_t* new_block = static_cast<uint8_t*>(_aligned_malloc(p_new_capacity, CACHE_LINE_SIZE));
+#else
+    uint8_t* new_block = static_cast<uint8_t*>(std::aligned_alloc(CACHE_LINE_SIZE, p_new_capacity));
+#endif
+    if (!new_block) return;
+
+    if (master_block_ptr && master_used > 0) {
+        std::memcpy(new_block, master_block_ptr, master_used);
+    }
+    if (p_new_capacity > master_used) {
+        std::memset(new_block + master_used, 0, p_new_capacity - master_used);
+    }
+
+    if (master_block_ptr) {
+#if defined(_MSC_VER)
+        _aligned_free(master_block_ptr);
+#else
+        std::free(master_block_ptr);
+#endif
+    }
+
+    master_block_ptr = new_block;
+    master_capacity = p_new_capacity;
+    global_version++;
+    rebase_count++;
+
+    for (uint32_t i = 0; i < buffers.size(); ++i) {
+        MemoryBufferPOD& buf = buffers[i];
+        if (buf.buffer_id >= id_to_index.size() || id_to_index[buf.buffer_id] != i) continue;
+
+        buf.master_block_ptr = master_block_ptr;
+        buf.version++;
+
+        if (buf.layout_type == BufferLayoutType::PAGED && buf.extra.paged.table_ptr) {
+            uint8_t* buffer_start = buf.master_block_ptr + buf.memory_offset;
+            for (uint32_t p = 0; p < buf.extra.paged.page_count; ++p) {
+                buf.extra.paged.table_ptr[p] = buffer_start + (p * buf.extra.paged.page_size_bytes);
+            }
+        }
+
+        buffer_dirty_flags[i] |= 0x1;
+    }
+}
+
+bool MemoryManagerDOD::shrink_master_block_to_fit(float p_headroom_ratio) {
+    std::unique_lock<std::shared_mutex> lock(manager_rw_lock);
+
+    // Slide all movable buffers down to pack free space to the tail
+    _compact_step_unlocked(std::numeric_limits<size_t>::max());
+
+    const float ratio = (p_headroom_ratio >= 0.0f) ? p_headroom_ratio : headroom_ratio;
+    const size_t padded = master_used + static_cast<size_t>(static_cast<double>(master_used) * ratio);
+    const size_t target_cap = MemoryUtilities::align_to(std::max<size_t>(4096, padded), 4096);
+
+    if (target_cap >= master_capacity) return false;
+
+    _reallocate_master_block_exact_unlocked(target_cap);
+    return true;
+}
+
+void MemoryManagerDOD::configure_buffer_scaling(uint32_t p_id, const BufferScalingPolicy& p_policy) {
+    std::unique_lock<std::shared_mutex> lock(manager_rw_lock);
+    if (p_id >= id_to_index.size() || id_to_index[p_id] == INVALID_ID) return;
+    const uint32_t idx = id_to_index[p_id];
+    BufferScalingPolicy policy = p_policy;
+    if (policy.baseline_bytes == 0) {
+        policy.baseline_bytes = buffers[idx].capacity_bytes;
+    }
+    if (policy.element_granularity_bytes == 0) {
+        policy.element_granularity_bytes = (buffers[idx].element_stride > 0)
+            ? buffers[idx].element_stride
+            : static_cast<uint32_t>(buffers[idx].alignment_requirement);
+    }
+    buffer_scaling_policies[idx] = policy;
+}
+
+BufferScalingPolicy MemoryManagerDOD::get_buffer_scaling(uint32_t p_id) const {
+    std::shared_lock<std::shared_mutex> lock(manager_rw_lock);
+    if (p_id >= id_to_index.size() || id_to_index[p_id] == INVALID_ID) return BufferScalingPolicy{};
+    return buffer_scaling_policies[id_to_index[p_id]];
+}
+
+uint32_t MemoryManagerDOD::apply_memory_scale(float p_scale_factor, bool p_shrink_master_block) {
+    std::unique_lock<std::shared_mutex> lock(manager_rw_lock);
+
+    const float clamped_scale = std::clamp(p_scale_factor, 0.05f, 4.0f);
+    active_scale_factor = clamped_scale;
+    uint32_t resized_count = 0;
+
+    for (uint32_t i = 0; i < buffers.size(); ++i) {
+        const MemoryBufferPOD& buf = buffers[i];
+        if (buf.buffer_id == system_command_ring_id) continue;
+        if (buf.buffer_id >= id_to_index.size() || id_to_index[buf.buffer_id] != i) continue;
+
+        const BufferScalingPolicy& pol = buffer_scaling_policies[i];
+        if (pol.tier == MemoryScalingTier::FIXED_CRITICAL) continue;
+
+        const size_t baseline = (pol.baseline_bytes > 0) ? pol.baseline_bytes : buf.capacity_bytes;
+        double effective_scale = static_cast<double>(clamped_scale);
+        if (pol.tier == MemoryScalingTier::SCALABLE_SQUARE) {
+            effective_scale = effective_scale * effective_scale;
+        } else if (pol.tier == MemoryScalingTier::TRANSIENT_EVICTABLE && clamped_scale < 0.75f) {
+            effective_scale = 0.0; // Snap down to min_bytes under heavy pressure (e.g., VR mode)
+        }
+
+        size_t target = static_cast<size_t>(std::llround(static_cast<double>(baseline) * effective_scale));
+        const size_t gran = (pol.element_granularity_bytes > 0) ? pol.element_granularity_bytes : 64;
+        target = MemoryUtilities::align_to(target, gran);
+
+        if (pol.min_bytes > 0 && target < pol.min_bytes) target = pol.min_bytes;
+        if (pol.max_bytes > 0 && target > pol.max_bytes) target = pol.max_bytes;
+        if (target == 0) target = gran;
+
+        if (target != buf.capacity_bytes) {
+            if (_resize_buffer_unlocked(buf.buffer_id, target)) {
+                resized_count++;
+            }
+        }
+    }
+
+    if (p_shrink_master_block) {
+        _compact_step_unlocked(std::numeric_limits<size_t>::max());
+        const size_t padded = master_used + static_cast<size_t>(static_cast<double>(master_used) * headroom_ratio);
+        const size_t target_cap = MemoryUtilities::align_to(std::max<size_t>(4096, padded), 4096);
+        if (target_cap < master_capacity) {
+            _reallocate_master_block_exact_unlocked(target_cap);
+        }
+    }
+
+    return resized_count;
+}
+
+uint32_t MemoryManagerDOD::apply_memory_budget_bytes(size_t p_target_master_bytes, bool p_shrink_master_block) {
+    float solved_scale = 1.0f;
+    {
+        std::shared_lock<std::shared_mutex> lock(manager_rw_lock);
+        size_t fixed_bytes = 0;
+        size_t scalable_baseline = 0;
+
+        for (uint32_t i = 0; i < buffers.size(); ++i) {
+            const MemoryBufferPOD& buf = buffers[i];
+            if (buf.buffer_id >= id_to_index.size() || id_to_index[buf.buffer_id] != i) continue;
+            const BufferScalingPolicy& pol = buffer_scaling_policies[i];
+            const size_t base = (pol.baseline_bytes > 0) ? pol.baseline_bytes : buf.capacity_bytes;
+
+            if (pol.tier == MemoryScalingTier::FIXED_CRITICAL) {
+                fixed_bytes += base;
+            } else {
+                scalable_baseline += base;
+            }
+        }
+
+        // Reserve headroom inside target budget
+        const size_t usable_budget = static_cast<size_t>(static_cast<double>(p_target_master_bytes) / (1.0 + headroom_ratio));
+        if (scalable_baseline > 0) {
+            if (usable_budget <= fixed_bytes) {
+                solved_scale = 0.05f;
+            } else {
+                solved_scale = static_cast<float>(static_cast<double>(usable_budget - fixed_bytes) / static_cast<double>(scalable_baseline));
+            }
+        }
+    }
+
+    return apply_memory_scale(solved_scale, p_shrink_master_block);
+}
+
+std::vector<FreeBlock> MemoryManagerDOD::get_free_blocks() const {
+    std::shared_lock<std::shared_mutex> lock(manager_rw_lock);
+    return free_blocks;
+}
+
+MemoryBudgetStats MemoryManagerDOD::get_budget_stats() const {
+    std::shared_lock<std::shared_mutex> lock(manager_rw_lock);
+    MemoryBudgetStats stats{};
+    stats.master_capacity = master_capacity;
+    stats.master_used = master_used;
+    stats.free_block_count = static_cast<uint32_t>(free_blocks.size());
+    stats.rebase_count = rebase_count;
+    stats.active_scale_factor = active_scale_factor;
+    stats.headroom_ratio = headroom_ratio;
+
+    for (const auto& fb : free_blocks) {
+        stats.total_free_bytes += fb.size;
+        if (fb.size > stats.largest_free_block) {
+            stats.largest_free_block = fb.size;
+        }
+    }
+
+    for (uint32_t i = 0; i < buffers.size(); ++i) {
+        if (buffers[i].buffer_id < id_to_index.size() && id_to_index[buffers[i].buffer_id] == i) {
+            stats.active_buffer_count++;
+        }
+    }
+
+    stats.fragmentation_ratio = (master_capacity > 0)
+        ? static_cast<float>(static_cast<double>(stats.total_free_bytes) / static_cast<double>(master_capacity))
+        : 0.0f;
+    return stats;
 }
 
 uint32_t MemoryManagerDOD::create_shadowed_buffer(BufferLayoutType p_layout, size_t p_size_bytes, int64_t p_max_elements, SelectionMode p_selection_mode) {
@@ -828,8 +1388,12 @@ void MemoryManagerDOD::_rebase_master_block_unlocked(size_t p_new_capacity) {
     master_block_ptr = new_block;
     master_capacity = p_new_capacity;
     global_version++;
+    rebase_count++;
 
-    for (auto& buf : buffers) {
+    for (uint32_t b_idx = 0; b_idx < buffers.size(); ++b_idx) {
+        MemoryBufferPOD& buf = buffers[b_idx];
+        if (buf.buffer_id >= id_to_index.size() || id_to_index[buf.buffer_id] != b_idx) continue;
+
         buf.master_block_ptr = master_block_ptr;
         buf.version++; 
         
@@ -840,8 +1404,7 @@ void MemoryManagerDOD::_rebase_master_block_unlocked(size_t p_new_capacity) {
             }
         }
         
-        uint32_t idx = id_to_index[buf.buffer_id];
-        buffer_dirty_flags[idx] |= 0x1; 
+        buffer_dirty_flags[b_idx] |= 0x1; 
     }
 }
 
@@ -865,7 +1428,11 @@ godot::String MemoryManagerDOD::get_allocation_report() const {
     report += "Master Block Capacity: " + godot::String::num(master_mb, 2) + " MB\n";
     report += "Master Block Used:     " + godot::String::num(master_used_mb, 2) + " MB\n";
     report += "Transient Capacity:    " + godot::String::num(transient_mb, 2) + " MB\n";
-    report += "Active Buffers:        " + godot::String::num_int64(buffers.size()) + "\n";
+    const MemoryBudgetStats stats = get_budget_stats();
+    report += "Active Buffers:        " + godot::String::num_int64(stats.active_buffer_count) + "\n";
+    report += "Free Blocks:           " + godot::String::num_int64(stats.free_block_count) + " (" + godot::String::num(stats.fragmentation_ratio * 100.0f, 1) + "% frag)\n";
+    report += "Rebase Count:          " + godot::String::num_int64(stats.rebase_count) + "\n";
+    report += "Active Scale Factor:   " + godot::String::num(stats.active_scale_factor, 2) + "x\n";
     report += "------------------------------------------------------\n";
 
     for (size_t i = 0; i < buffers.size(); ++i) {

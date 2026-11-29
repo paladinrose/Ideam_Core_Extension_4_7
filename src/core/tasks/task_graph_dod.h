@@ -4,6 +4,7 @@
 #include "../memory/memory_common.h"
 #include "i_native_task.h"
 
+#include <godot_cpp/variant/callable.hpp>
 #include <godot_cpp/variant/variant.hpp>
 #include <godot_cpp/classes/rendering_device.hpp>
 #include <godot_cpp/classes/image.hpp>
@@ -52,7 +53,60 @@ struct TaskPortOffsets {
     uint32_t count = 0;
 };
 
+/**
+ * WaveDispatchState
+ * Zero-allocation state bridge read by WorkerThreadPool worker threads during a wave.
+ * Guaranteed immutable while add_group_task() is in flight and synchronized by
+ * wait_for_group_task_completion() before returning from _batch_execute_wave().
+ */
+/**
+ * WaveTelemetryPOD
+ * Per-wave execution telemetry captured with zero heap allocations per tick.
+ */
+struct WaveTelemetryPOD {
+    uint32_t wave_index = 0;
+    uint32_t cpu_node_count = 0;
+    uint32_t gpu_node_count = 0;
+    uint32_t reflection_node_count = 0;
+    double cpu_worker_ms = 0.0;
+    double gpu_dispatch_ms = 0.0;
+    double reflection_ms = 0.0;
+    uint32_t tier2_command_count = 0;
+    bool used_worker_pool = false;
+};
+
+struct GraphTickTelemetryPOD {
+    double total_tick_ms = 0.0;
+    uint32_t wave_count = 0;
+    uint32_t tier1_command_count = 0;
+    uint32_t tier2_command_count = 0;
+};
+
+struct WaveDispatchState {
+    enum class Mode : uint8_t {
+        WAVE_NODES,        // Each group element index executes wave_cpu_indices[index]
+        SINGLE_NODE_RANGE  // Each group element index executes a cache-line-aligned chunk of range_node_id
+    };
+
+    Mode mode = Mode::WAVE_NODES;
+    const NodeID* wave_nodes = nullptr;
+    void** workspaces = nullptr;
+    double delta = 0.0;
+
+    // Intra-task range slicing parameters (Mode::SINGLE_NODE_RANGE)
+    NodeID range_node_id = INVALID_ID;
+    uint32_t range_wave_slot = 0;
+    int64_t range_total_elements = 0;
+    int64_t range_chunk_size = 64;
+};
+
 class TaskGraphDOD : public MemoryGraphDOD {
+public:
+    // Minimum element count before slicing a single heavy NATIVE_CPU node across WorkerThreadPool.
+    static constexpr int64_t PARALLEL_MIN_ELEMENTS = 2048;
+    // Chunk granularity aligned to 64 elements to eliminate false sharing across worker threads.
+    static constexpr int64_t PARALLEL_CHUNK_ALIGN  = 64;
+
 protected:
     std::vector<TaskTypeDOD> task_types;
     std::vector<TaskCPUMetadata> cpu_metadata;
@@ -92,14 +146,35 @@ protected:
 
     std::vector<std::shared_ptr<TaskGraphDOD>> child_graphs;
 
+    // --- Reusable Wave Scratch & WorkerThreadPool Dispatch State (Zero Per-Frame Allocations) ---
+    std::vector<NodeID> current_wave_nodes;
+    std::vector<void*> wave_workspaces;
+    std::vector<TransientSlice> wave_transient_slices;
+    std::vector<uint32_t> wave_cpu_indices;
+    std::vector<uint32_t> wave_gpu_indices;
+    std::vector<uint32_t> wave_reflection_indices;
+
+    WaveDispatchState wave_dispatch_state;
+    godot::Callable worker_dispatch_callable;
+    bool parallel_execution_enabled = true;
+
+    // --- Wave Telemetry (Phase 4) ---
+    std::vector<WaveTelemetryPOD> last_wave_telemetry;
+    GraphTickTelemetryPOD last_tick_telemetry;
+    uint32_t active_wave_telemetry_index = 0;
+
     // --- Internal Execution Pipeline ---
     void _bake_port_connections();
-    void _clean_selections(NodeID p_id, void* p_workspace);
+    void _clean_selections(NodeID p_id, void* p_workspace, const TransientSlice& p_slice);
     
     void _batch_prepare_wave(const NodeID* p_nodes, uint32_t p_count, double p_delta, void** p_workspaces);
     void _batch_setup_wave(const NodeID* p_nodes, uint32_t p_count);
     void _batch_execute_wave(const NodeID* p_nodes, uint32_t p_count, double p_delta, void** p_workspaces);
     void _batch_resolve_wave(const NodeID* p_nodes, uint32_t p_count);
+
+    void _execute_cpu_bucket_inline(const NodeID* p_nodes, double p_delta, void** p_workspaces);
+    void _record_gpu_compute_bucket(const NodeID* p_nodes);
+    void _execute_reflection_bucket(const NodeID* p_nodes, double p_delta);
     
     void _process_tier2_commands(const NodeID* p_nodes, uint32_t p_count);
     void _process_tier1_commands();
@@ -118,6 +193,33 @@ public:
     inline void retain_child_graph(std::shared_ptr<TaskGraphDOD> p_child) {
         child_graphs.push_back(p_child);
     }
+
+    // --- WorkerThreadPool Dispatch Bridge ---
+    inline void set_worker_dispatch_callable(const godot::Callable& p_callable) {
+        worker_dispatch_callable = p_callable;
+    }
+
+    inline void set_parallel_execution_enabled(bool p_enabled) noexcept {
+        parallel_execution_enabled = p_enabled;
+    }
+
+    [[nodiscard]] inline bool is_parallel_execution_enabled() const noexcept {
+        return parallel_execution_enabled;
+    }
+
+    /**
+     * dispatch_wave_element
+     * Invoked by Godot's WorkerThreadPool via worker_dispatch_callable for each element index
+     * in the active wave or intra-task parallel slice.
+     */
+    void dispatch_wave_element(int32_t p_element_index);
+
+    /**
+     * get_max_wave_transient_requirement
+     * Computes an upper bound on transient scratch bytes required by a single wave of this graph,
+     * used by SubGraphTask to reserve an isolated TransientSlice from its parent wave.
+     */
+    [[nodiscard]] size_t get_max_wave_transient_requirement() const noexcept;
     
     // --- Configuration ---
     NodeID add_task_node(TaskTypeDOD p_type);
@@ -136,6 +238,14 @@ public:
     void set_port_constants(NodeID p_id, std::span<const godot::Variant> p_constants);
 
     MemoryGrantPOD* get_grant_mutable(NodeID p_id);
+
+    [[nodiscard]] inline std::span<const WaveTelemetryPOD> get_last_wave_telemetry() const noexcept {
+        return last_wave_telemetry;
+    }
+
+    [[nodiscard]] inline const GraphTickTelemetryPOD& get_last_tick_telemetry() const noexcept {
+        return last_tick_telemetry;
+    }
 
     [[nodiscard]] inline std::span<const TaskGraphCommandPOD> get_tier1_commands() const noexcept {
         return tier1_meta;
@@ -170,7 +280,7 @@ public:
         }
     }
     
-    void execute_graph_dod(double p_delta);
+    void execute_graph_dod(double p_delta, TransientSlice* p_parent_slice = nullptr);
     
     virtual void defragment() override;
     void clear();

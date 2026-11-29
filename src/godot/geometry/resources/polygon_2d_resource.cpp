@@ -1,4 +1,5 @@
 #include "polygon_2d_resource.h"
+#include <godot_cpp/classes/geometry2d.hpp>
 
 #include <godot_cpp/core/class_db.hpp>
 #include <godot_cpp/variant/callable.hpp>
@@ -72,6 +73,11 @@ void Polygon2DResource::_bind_methods() {
         &Polygon2DResource::clip_half_plane
     );
     ClassDB::bind_method(D_METHOD("clip_convex", "convex_clip"), &Polygon2DResource::clip_convex);
+    ClassDB::bind_method(D_METHOD("boolean_combine", "other"), &Polygon2DResource::boolean_combine);
+    ClassDB::bind_method(D_METHOD("boolean_subtract", "other"), &Polygon2DResource::boolean_subtract);
+    ClassDB::bind_method(D_METHOD("boolean_intersect", "other"), &Polygon2DResource::boolean_intersect);
+    ClassDB::bind_method(D_METHOD("boolean_exclude", "other"), &Polygon2DResource::boolean_exclude);
+    ClassDB::bind_method(D_METHOD("boolean_operation", "operation", "other"), &Polygon2DResource::boolean_operation);
 
     // --- Shape Generators ---
     ClassDB::bind_method(D_METHOD("create_rectangle", "center", "size"), &Polygon2DResource::create_rectangle);
@@ -507,6 +513,52 @@ void Polygon2DResource::commit_clip_convex(const godot::PackedVector2Array &p_co
     const godot::PackedVector2Array clipped = clip_convex(p_convex_clip);
     set_vertices(clipped);
     commit_snapshot_action("Clip Polygon Against Convex Boundary", before, get_snapshot_state());
+}
+
+godot::TypedArray<godot::PackedVector2Array> Polygon2DResource::boolean_combine(
+    const godot::PackedVector2Array &p_other
+) const {
+    return boolean_operation(CSG_OP_UNION, p_other);
+}
+
+godot::TypedArray<godot::PackedVector2Array> Polygon2DResource::boolean_subtract(
+    const godot::PackedVector2Array &p_other
+) const {
+    return boolean_operation(CSG_OP_DIFFERENCE, p_other);
+}
+
+godot::TypedArray<godot::PackedVector2Array> Polygon2DResource::boolean_intersect(
+    const godot::PackedVector2Array &p_other
+) const {
+    return boolean_operation(CSG_OP_INTERSECTION, p_other);
+}
+
+godot::TypedArray<godot::PackedVector2Array> Polygon2DResource::boolean_exclude(
+    const godot::PackedVector2Array &p_other
+) const {
+    return boolean_operation(CSG_OP_XOR, p_other);
+}
+
+godot::TypedArray<godot::PackedVector2Array> Polygon2DResource::boolean_operation(
+    GeometryCSGOperation2D p_op,
+    const godot::PackedVector2Array &p_other
+) const {
+    godot::TypedArray<godot::PackedVector2Array> empty;
+    godot::Geometry2D *g2d = godot::Geometry2D::get_singleton();
+    const godot::PackedVector2Array self_poly = get_vertices();
+    if (!g2d || self_poly.size() < 3 || p_other.size() < 3) return empty;
+
+    switch (p_op) {
+        case CSG_OP_UNION:
+            return g2d->merge_polygons(self_poly, p_other);
+        case CSG_OP_DIFFERENCE:
+            return g2d->clip_polygons(self_poly, p_other);
+        case CSG_OP_INTERSECTION:
+            return g2d->intersect_polygons(self_poly, p_other);
+        case CSG_OP_XOR:
+            return g2d->exclude_polygons(self_poly, p_other);
+    }
+    return empty;
 }
 
 } // namespace ideam::godot_ext

@@ -1,4 +1,5 @@
 #include "game_hub.h"
+#include <godot_cpp/classes/engine_debugger.hpp>
 #include <godot_cpp/core/class_db.hpp>
 #include <godot_cpp/classes/scene_tree.hpp>
 #include <godot_cpp/classes/window.hpp>
@@ -108,13 +109,28 @@ void GameHub::_bind_methods() {
     godot::ClassDB::bind_method(godot::D_METHOD("_on_openxr_focused_state"), &GameHub::_on_openxr_focused_state);
     godot::ClassDB::bind_method(godot::D_METHOD("_on_openxr_session_stopping"), &GameHub::_on_openxr_session_stopping);
     godot::ClassDB::bind_method(godot::D_METHOD("_on_openxr_pose_recentered"), &GameHub::_on_openxr_pose_recentered);
+    godot::ClassDB::bind_method(godot::D_METHOD("_on_debugger_vr_message", "message", "data"), &GameHub::_on_debugger_vr_message);
 }
 
 GameHub::GameHub() {}
 
-GameHub::~GameHub() {}
+GameHub::~GameHub() {
+    if (vr_debugger_capture_registered) {
+        if (godot::EngineDebugger* dbg = godot::EngineDebugger::get_singleton()) {
+            if (dbg->has_capture("ideam_vr")) {
+                dbg->unregister_message_capture("ideam_vr");
+            }
+        }
+        vr_debugger_capture_registered = false;
+    }}
 
 void GameHub::_ready() {
+    if (godot::EngineDebugger* dbg = godot::EngineDebugger::get_singleton()) {
+        if (dbg->is_active() && !dbg->has_capture("ideam_vr")) {
+            dbg->register_message_capture("ideam_vr", godot::Callable(this, "_on_debugger_vr_message"));
+            vr_debugger_capture_registered = true;
+        }
+    }
     if (_is_ready || godot::Engine::get_singleton()->is_editor_hint()) {
         return;
     }
@@ -213,6 +229,7 @@ bool GameHub::start_xr() {
     }
 
     xr_is_enabled = true;
+    _notify_editor_xr_state(true);
     emit_signal("xr_enabled");
     return true;
 }
@@ -224,15 +241,51 @@ void GameHub::end_xr() {
     xr_is_enabled = false;
     xr_is_started = false;
     xr_is_focussed = false;
+    _notify_editor_xr_state(false);
     emit_signal("xr_disabled");
+}
+
+void GameHub::_notify_editor_xr_state(bool p_is_immersive) {
+    if (godot::EngineDebugger* dbg = godot::EngineDebugger::get_singleton()) {
+        if (dbg->is_active()) {
+            godot::Array payload;
+            payload.push_back(p_is_immersive);
+            dbg->send_message("ideam_vr:xr_state_changed", payload);
+        }
+    }
+}
+
+bool GameHub::_on_debugger_vr_message(const godot::String& p_message, const godot::Array& p_data) {
+    (void)p_data;
+    if (p_message == "headset_released" || p_message == "ideam_vr:headset_released") {
+        if (pending_immersive_after_editor_handoff) {
+            pending_immersive_after_editor_handoff = false;
+            if (start_xr()) {
+                emit_signal("entered_immersive_mode");
+            }
+        }
+        return true;
+    }
+    return false;
 }
 
 bool GameHub::switch_to_immersive_mode() {
     bool ok = start_xr();
     if (ok) {
         emit_signal("entered_immersive_mode");
+        return true;
     }
-    return ok;
+
+    // If start_xr() failed while attached to the Godot Editor debugger (e.g., Editor was
+    // holding OpenXR during monitor-only playtest), request headset handoff and retry on ACK.
+    if (godot::EngineDebugger* dbg = godot::EngineDebugger::get_singleton()) {
+        if (dbg->is_active()) {
+            pending_immersive_after_editor_handoff = true;
+            godot::Array payload;
+            dbg->send_message("ideam_vr:request_headset", payload);
+        }
+    }
+    return false;
 }
 
 bool GameHub::switch_to_windowed_mode() {

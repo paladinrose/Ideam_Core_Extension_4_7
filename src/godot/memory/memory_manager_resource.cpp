@@ -97,6 +97,20 @@ void MemoryManagerResource::_bind_methods() {
     ClassDB::bind_method(D_METHOD("get_transient_capacity_mb"), &MemoryManagerResource::get_transient_capacity_mb);
     ADD_PROPERTY(PropertyInfo(Variant::INT, "transient_capacity_mb"), "set_transient_capacity_mb", "get_transient_capacity_mb");
 
+    ClassDB::bind_method(D_METHOD("set_headroom_ratio", "ratio"), &MemoryManagerResource::set_headroom_ratio);
+    ClassDB::bind_method(D_METHOD("get_headroom_ratio"), &MemoryManagerResource::get_headroom_ratio);
+    ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "headroom_ratio", PROPERTY_HINT_RANGE, "0.0,1.0,0.05"), "set_headroom_ratio", "get_headroom_ratio");
+
+    ClassDB::bind_method(D_METHOD("set_memory_scale_factor", "scale"), &MemoryManagerResource::set_memory_scale_factor);
+    ClassDB::bind_method(D_METHOD("get_memory_scale_factor"), &MemoryManagerResource::get_memory_scale_factor);
+    ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "memory_scale_factor", PROPERTY_HINT_RANGE, "0.1,4.0,0.05,suffix:x"), "set_memory_scale_factor", "get_memory_scale_factor");
+
+    ClassDB::bind_method(D_METHOD("apply_memory_scale", "scale", "shrink_master_block"), &MemoryManagerResource::apply_memory_scale, DEFVAL(false));
+    ClassDB::bind_method(D_METHOD("apply_memory_budget_mb", "target_mb", "shrink_master_block"), &MemoryManagerResource::apply_memory_budget_mb, DEFVAL(true));
+    ClassDB::bind_method(D_METHOD("compact_memory_step", "max_bytes_budget"), &MemoryManagerResource::compact_memory_step);
+    ClassDB::bind_method(D_METHOD("shrink_master_block_to_fit"), &MemoryManagerResource::shrink_master_block_to_fit);
+    ClassDB::bind_method(D_METHOD("get_memory_budget_stats"), &MemoryManagerResource::get_memory_budget_stats);
+
     ClassDB::bind_method(D_METHOD("register_consumer_buffers", "consumer", "consumer_buffers"), &MemoryManagerResource::register_consumer_buffers);
     ClassDB::bind_method(D_METHOD("clear_consumer_buffers", "consumer"), &MemoryManagerResource::clear_consumer_buffers);
     ClassDB::bind_method(D_METHOD("set_managed_buffers", "managed_buffers"), &MemoryManagerResource::set_managed_buffers);
@@ -795,10 +809,17 @@ int MemoryManagerResource::get_total_projected_footprint_bytes() const {
 void MemoryManagerResource::initialize_backend() {
     if (backend_manager) return; 
 
-    size_t total_capacity = static_cast<size_t>(get_total_projected_footprint_bytes());
+    const size_t base_capacity = static_cast<size_t>(get_total_projected_footprint_bytes());
+    // Reserve dedicated slack headroom (default 20%) so Case C localized relocations
+    // succeed in O(1) without triggering a full Master Block rebase.
+    const size_t total_capacity = core::MemoryUtilities::align_to(
+        base_capacity + static_cast<size_t>(static_cast<double>(base_capacity) * headroom_ratio),
+        4096
+    );
     size_t transient_capacity = static_cast<size_t>(transient_capacity_mb) * 1024 * 1024;
 
     backend_manager = std::make_shared<core::MemoryManagerDOD>(total_capacity, transient_capacity);
+    backend_manager->set_headroom_ratio(headroom_ratio);
 
     // 1. Process User Data Buffers
     for (int i = 0; i < buffer_schemas.size(); ++i) {
@@ -1537,6 +1558,72 @@ godot::Error MemoryManagerResource::load_from_json_file(const godot::String& p_p
 
     from_dictionary(parsed);
     return godot::OK;
+}
+
+void MemoryManagerResource::set_headroom_ratio(float p_ratio) {
+    headroom_ratio = (p_ratio < 0.0f) ? 0.0f : (p_ratio > 1.0f ? 1.0f : p_ratio);
+    if (backend_manager) {
+        backend_manager->set_headroom_ratio(headroom_ratio);
+    }
+    emit_changed();
+}
+
+float MemoryManagerResource::get_headroom_ratio() const {
+    return headroom_ratio;
+}
+
+void MemoryManagerResource::set_memory_scale_factor(float p_scale) {
+    memory_scale_factor = (p_scale < 0.05f) ? 0.05f : (p_scale > 4.0f ? 4.0f : p_scale);
+    if (backend_manager) {
+        backend_manager->apply_memory_scale(memory_scale_factor, false);
+    }
+    emit_changed();
+}
+
+float MemoryManagerResource::get_memory_scale_factor() const {
+    return memory_scale_factor;
+}
+
+int MemoryManagerResource::apply_memory_scale(float p_scale, bool p_shrink_master_block) {
+    memory_scale_factor = (p_scale < 0.05f) ? 0.05f : (p_scale > 4.0f ? 4.0f : p_scale);
+    if (!backend_manager) return 0;
+    return static_cast<int>(backend_manager->apply_memory_scale(memory_scale_factor, p_shrink_master_block));
+}
+
+int MemoryManagerResource::apply_memory_budget_mb(float p_target_mb, bool p_shrink_master_block) {
+    if (!backend_manager || p_target_mb <= 0.0f) return 0;
+    const size_t target_bytes = static_cast<size_t>(static_cast<double>(p_target_mb) * 1024.0 * 1024.0);
+    const uint32_t resized = backend_manager->apply_memory_budget_bytes(target_bytes, p_shrink_master_block);
+    memory_scale_factor = backend_manager->get_active_scale_factor();
+    return static_cast<int>(resized);
+}
+
+int MemoryManagerResource::compact_memory_step(int p_max_bytes_budget) {
+    if (!backend_manager || p_max_bytes_budget <= 0) return 0;
+    return static_cast<int>(backend_manager->compact_step(static_cast<size_t>(p_max_bytes_budget)));
+}
+
+bool MemoryManagerResource::shrink_master_block_to_fit() {
+    if (!backend_manager) return false;
+    return backend_manager->shrink_master_block_to_fit(headroom_ratio);
+}
+
+godot::Dictionary MemoryManagerResource::get_memory_budget_stats() const {
+    godot::Dictionary d;
+    if (!backend_manager) return d;
+    const core::MemoryBudgetStats stats = backend_manager->get_budget_stats();
+    d["master_capacity"] = static_cast<int64_t>(stats.master_capacity);
+    d["master_used"] = static_cast<int64_t>(stats.master_used);
+    d["total_free_bytes"] = static_cast<int64_t>(stats.total_free_bytes);
+    d["largest_free_block"] = static_cast<int64_t>(stats.largest_free_block);
+    d["free_block_count"] = static_cast<int64_t>(stats.free_block_count);
+    d["active_buffer_count"] = static_cast<int64_t>(stats.active_buffer_count);
+    d["rebase_count"] = static_cast<int64_t>(stats.rebase_count);
+    d["fragmentation_ratio"] = stats.fragmentation_ratio;
+    d["fragmentation_pct"] = stats.fragmentation_ratio * 100.0f;
+    d["active_scale_factor"] = stats.active_scale_factor;
+    d["headroom_ratio"] = stats.headroom_ratio;
+    return d;
 }
 
 } // namespace ideam::godot_ext

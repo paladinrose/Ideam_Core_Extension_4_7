@@ -16,6 +16,12 @@
 // --- Controls ---
 #include "godot/controls/runtime_resource_picker.h"
 #include "godot/controls/runtime_inspector.h"
+#include "godot/controls/3d/ui_atlas_subviewport.h"
+#include "godot/controls/3d/control_3d_theme.h"
+#include "godot/controls/3d/control_3d.h"
+#include "godot/controls/3d/spatial_pointer_3d.h"
+#include "godot/controls/3d/control_3d_pool.h"
+#include "godot/controls/3d/labeller_3d.h"
 #include "godot/controls/heatmap_grid.h"
 #include "godot/controls/circular_gauge.h"
 #include "godot/controls/selection_list.h"
@@ -174,6 +180,7 @@
 // --- Geometry (Shared Resources, 2D-to-3D Projector, 2D Canvases & Controls, DOD Bridge, Inspectors & Plugin) ---
 #include "godot/geometry/geometry_resource.h"
 #include "godot/geometry/geometry_2d_projector_3d.h"
+#include "godot/geometry/csg_polygon_node_2d.h"
 #include "godot/geometry/resources/polygon_2d_resource.h"
 #include "godot/geometry/resources/voronoi_diagram_2d_resource.h"
 #include "godot/geometry/resources/sdf_grid_2d_resource.h"
@@ -408,6 +415,14 @@
 #include "godot/games/ideam_games_plugin.h"
 
 #include "godot/games/game_hub.h"
+#include "godot/vr/ideam_xr_session_coordinator.h"
+#include "godot/vr/ideam_vr_spatial_rig_3d.h"
+#include "godot/vr/spatial_scene_tree_visualizer_3d.h"
+#include "godot/vr/runtime_scene_tree_control.h"
+#ifdef TOOLS_ENABLED
+#include "godot/vr/ideam_vr_debugger_plugin.h"
+#include "godot/vr/ideam_vr_plugin.h"
+#endif
 #include "godot/games/game.h"
 
 #include "godot/games/game_player_manager.h"
@@ -516,6 +531,12 @@ void initialize_ideam_core_module(ModuleInitializationLevel p_level) {
         // --- Controls ---
         GDREGISTER_CLASS(ideam::godot_ext::RuntimeResourcePicker);
         GDREGISTER_CLASS(ideam::godot_ext::RuntimeInspector);
+        GDREGISTER_CLASS(ideam::godot_ext::UIAtlasSubViewport);
+        GDREGISTER_CLASS(ideam::godot_ext::Control3DTheme);
+        GDREGISTER_CLASS(ideam::godot_ext::Control3D);
+        GDREGISTER_CLASS(ideam::godot_ext::SpatialPointer3D);
+        GDREGISTER_CLASS(ideam::godot_ext::Control3DPool);
+        GDREGISTER_CLASS(ideam::godot_ext::Labeller3D);
         GDREGISTER_CLASS(ideam::godot_ext::CircularGauge);
         GDREGISTER_CLASS(ideam::godot_ext::HeatmapGrid);
         GDREGISTER_CLASS(ideam::godot_ext::SelectionList);
@@ -650,6 +671,7 @@ void initialize_ideam_core_module(ModuleInitializationLevel p_level) {
         GDREGISTER_CLASS(ideam::godot_ext::SDFGrid2DResource);
         GDREGISTER_CLASS(ideam::godot_ext::TensorField2DResource);
         GDREGISTER_CLASS(ideam::godot_ext::Geometry2DProjector3D);
+        GDREGISTER_CLASS(ideam::godot_ext::CSGPolygonNode2D);
         GDREGISTER_CLASS(ideam::godot_ext::DataOrientedGeometry);
         GDREGISTER_CLASS(ideam::godot_ext::GeometryTaskHost);
 
@@ -914,6 +936,10 @@ void initialize_ideam_core_module(ModuleInitializationLevel p_level) {
         GDREGISTER_ABSTRACT_CLASS(ideam::godot_ext::GameEntity);
         
         GDREGISTER_CLASS(ideam::godot_ext::GameHub);
+        GDREGISTER_CLASS(ideam::godot_ext::IdeamXRSessionCoordinator);
+        GDREGISTER_CLASS(ideam::godot_ext::IdeamVRSpatialRig3D);
+        GDREGISTER_CLASS(ideam::godot_ext::SpatialSceneTreeVisualizer3D);
+        GDREGISTER_CLASS(ideam::godot_ext::RuntimeSceneTreeControl);
         GDREGISTER_CLASS(ideam::godot_ext::Game);
         GDREGISTER_CLASS(ideam::godot_ext::DataOrientedGame);
         GDREGISTER_CLASS(ideam::godot_ext::GamePlayer);
@@ -1076,6 +1102,10 @@ void initialize_ideam_core_module(ModuleInitializationLevel p_level) {
         GDREGISTER_CLASS(ideam::godot_ext::GameplayRuleEditorInspectorPlugin);
         GDREGISTER_CLASS(ideam::godot_ext::GameplayStyleCascadeDock);
         GDREGISTER_CLASS(ideam::godot_ext::IdeamGamesPlugin);
+#ifdef TOOLS_ENABLED
+        GDREGISTER_CLASS(ideam::godot_ext::IdeamVRDebuggerPlugin);
+        GDREGISTER_CLASS(ideam::godot_ext::IdeamVRPlugin);
+#endif
 
         // --- Project Tools Editor Plugin ---
         GDREGISTER_CLASS(ideam::godot_ext::IdeamProjectPlugin);

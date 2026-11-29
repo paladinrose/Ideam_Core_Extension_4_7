@@ -20,8 +20,8 @@ def _arg_bool(name, default):
 build_docs = _arg_bool("build_docs", True)
 # Default fast_link ON for debug/editor builds, OFF for release builds.
 fast_link = _arg_bool("fast_link", env["target"] != "template_release")
-# Optional SIMD target ISA (default | sse2 | avx2 | avx512 | native) & vectorization report.
-simd_mode = ARGUMENTS.get("simd", "default").strip().lower()
+# SIMD target ISA (avx2 [default] | sse2 | avx512 | native | default) & vectorization report.
+simd_mode = ARGUMENTS.get("simd", "avx2").strip().lower()
 vec_report = _arg_bool("vec_report", False)
 
 # --- DATA OWNERSHIP & IDENTITY ---
@@ -44,9 +44,10 @@ if env.get("is_msvc", False):
     env.Append(CPPDEFINES=["_ENABLE_EXTENDED_ALIGNED_STORAGE"])
 else:
     # GCC 14+ / Clang 18+ support.
-    env.Append(CXXFLAGS=["-std=c++26"])
+    # -ffp-contract=fast enables safe FMA contraction without breaking IEEE-754 NaN/Inf semantics.
+    env.Append(CXXFLAGS=["-std=c++26", "-ffp-contract=fast"])
 
-# --- OPTIONAL SIMD & VECTORIZATION REPORT FLAGS ---
+# --- SIMD & VECTORIZATION REPORT FLAGS ---
 is_x86 = env.get("arch", "x86_64") in ("x86_64", "x86_32")
 if is_x86:
     if env.get("is_msvc", False):

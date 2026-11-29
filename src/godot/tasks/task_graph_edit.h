@@ -91,6 +91,11 @@ public:
 
     void set_menu_hierarchy_mode(int p_mode);
     int get_menu_hierarchy_mode() const;
+
+    // --- Phase 4: Static Performance Lints & IdeamTutorials Integration ---
+    godot::Array run_static_lints();
+    void clear_lint_highlights();
+    void request_help();
 };
 
 } // namespace ideam::godot_ext
