@@ -27,7 +27,8 @@ namespace ideam::godot_ext {
 enum BodyPlanArchetypePreset : int32_t {
     BODY_PLAN_HUMANOID  = 0,
     BODY_PLAN_QUADRUPED = 1,
-    BODY_PLAN_AVIAN     = 2
+    BODY_PLAN_AVIAN         = 2,
+    BODY_PLAN_IDEAL_MALE_8H = 3
 };
 
 class BodyPlanResource : public godot::Resource {
@@ -149,6 +150,7 @@ public:
     void setup_loomis_humanoid_plan();
     void setup_loomis_quadruped_plan();
     void setup_loomis_avian_plan();
+    void setup_loomis_ideal_male_8h_plan();
 };
 
 } // namespace ideam::godot_ext

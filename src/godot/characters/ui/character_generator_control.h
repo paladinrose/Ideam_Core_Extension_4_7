@@ -20,6 +20,8 @@
 #include "../loomis_character_3d_resource.h"
 #include "../../tools/domain/domain_tool_interface.h"
 #include "../../tools/tool_context.h"
+#include "../../design/metamorphic_container_3d.h"
+#include <godot_cpp/classes/h_slider.hpp>
 
 #include <godot_cpp/classes/button.hpp>
 #include <godot_cpp/classes/check_button.hpp>
@@ -48,6 +50,14 @@ private:
     godot::VBoxContainer *sliders_vbox_  = nullptr;
     godot::Label *bridge_telemetry_lbl_  = nullptr;
     godot::Label *balance_telemetry_lbl_ = nullptr;
+
+    // Metamorphic Body-Horror Mutation Controls (Phase 7)
+    godot::Ref<MetamorphicMutationResource> mutation_profile_;
+    core::FormScaffoldCore baseline_scaffold_snapshot_;
+    bool has_baseline_scaffold_snapshot_ = false;
+    godot::OptionButton *mutation_preset_opt_ = nullptr;
+    godot::HSlider *mutation_phase_slider_    = nullptr;
+    godot::Label *mutation_phase_lbl_         = nullptr;
 
     void _build_ui();
     void _rebuild_parameter_sliders();
@@ -91,6 +101,9 @@ public:
     void _on_apply_detail_preset_pressed(const godot::String &p_preset_id);
     void _on_help_pressed();
     void _on_instance_changed();
+    void _on_mutation_preset_selected(int p_index);
+    void _on_mutation_phase_changed(double p_phase);
+    void _on_mutation_reroll_pressed();
 };
 
 } // namespace ideam::godot_ext

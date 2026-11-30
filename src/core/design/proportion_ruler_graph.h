@@ -95,6 +95,8 @@ public:
 
     bool set_node_ratio(uint32_t p_id, float p_ratio) noexcept;
     bool set_node_bias(uint32_t p_id, float p_bias) noexcept;
+    bool set_node_landmark(uint32_t p_id, bool p_is_landmark) noexcept;
+    bool remove_node(uint32_t p_id);
 
     /**
      * Evaluates the entire constraint DAG in topological order (cycle-safe).

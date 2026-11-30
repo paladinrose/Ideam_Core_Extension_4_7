@@ -84,6 +84,9 @@ public:
         bool p_is_landmark = false
     );
     bool set_node_ratio(int p_node_id, real_t p_ratio);
+    bool set_node_bias(int p_node_id, real_t p_bias);
+    bool set_node_landmark(int p_node_id, bool p_is_landmark);
+    bool remove_ruler_node(int p_node_id);
     bool evaluate();
 
     [[nodiscard]] real_t get_value_by_name(const godot::String &p_name, real_t p_fallback = 0.0f) const;

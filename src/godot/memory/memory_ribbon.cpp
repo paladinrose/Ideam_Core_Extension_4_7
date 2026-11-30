@@ -307,10 +307,8 @@ void MemoryRibbon::_build_ribbon() {
                 gap->set_v_size_flags(SIZE_EXPAND_FILL);
                 gap->set_tooltip_text(
                     String("Reclaimed Free Block #") + String::num_int64(static_cast<int64_t>(i)) +
-                    "
-Offset: " + String::num_int64(static_cast<int64_t>(fb.offset)) + " B" +
-                    "
-Size: " + String::num(kb, 2) + " KB (available for best-fit reuse)"
+                    String("Offset: ") + String::num_int64(static_cast<int64_t>(fb.offset)) + " B" +
+                    String("Size: ") + String::num(kb, 2) + " KB (available for best-fit reuse)"
                 );
 
                 float proportion = static_cast<float>(fb.size) / total_bytes;
@@ -332,9 +330,8 @@ Size: " + String::num(kb, 2) + " KB (available for best-fit reuse)"
                 slack->set_h_size_flags(SIZE_EXPAND_FILL);
                 slack->set_v_size_flags(SIZE_EXPAND_FILL);
                 slack->set_tooltip_text(
-                    String("Dedicated Tail Slack Headroom
-Size: ") + String::num(slack_kb, 2) +
-                    " KB (zero-rebase Case C relocation buffer)"
+                    String("Dedicated Tail Slack Headroom Size: ") + String::num(slack_kb, 2) +
+                    String(" KB (zero-rebase Case C relocation buffer)")
                 );
                 float proportion = static_cast<float>(tail_slack) / total_bytes;
                 slack->set_stretch_ratio(MIN_STRETCH_RATIO * 0.5f + proportion);

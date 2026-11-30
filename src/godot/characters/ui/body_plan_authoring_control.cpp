@@ -23,6 +23,7 @@ void BodyPlanAuthoringControl::_bind_methods() {
     ClassDB::bind_method(D_METHOD("_on_starter_humanoid_pressed"), &BodyPlanAuthoringControl::_on_starter_humanoid_pressed);
     ClassDB::bind_method(D_METHOD("_on_starter_quadruped_pressed"), &BodyPlanAuthoringControl::_on_starter_quadruped_pressed);
     ClassDB::bind_method(D_METHOD("_on_starter_avian_pressed"), &BodyPlanAuthoringControl::_on_starter_avian_pressed);
+    ClassDB::bind_method(D_METHOD("_on_starter_ideal_male_8h_pressed"), &BodyPlanAuthoringControl::_on_starter_ideal_male_8h_pressed);
     ClassDB::bind_method(D_METHOD("_on_help_pressed"), &BodyPlanAuthoringControl::_on_help_pressed);
     ClassDB::bind_method(D_METHOD("_on_plan_changed"), &BodyPlanAuthoringControl::_on_plan_changed);
 }
@@ -71,6 +72,7 @@ void BodyPlanAuthoringControl::_build_ui() {
     add_starter("Humanoid Base",  "characters.plan_authoring.starter_humanoid",  "_on_starter_humanoid_pressed");
     add_starter("Quadruped Base", "characters.plan_authoring.starter_quadruped", "_on_starter_quadruped_pressed");
     add_starter("Avian Base",     "characters.plan_authoring.starter_avian",     "_on_starter_avian_pressed");
+    add_starter("Ideal Male 8H",  "characters.plan_authoring.starter_ideal_male_8h", "_on_starter_ideal_male_8h_pressed");
 
     auto *help_btn = memnew(Button);
     help_btn->set_text("?");
@@ -79,6 +81,37 @@ void BodyPlanAuthoringControl::_build_ui() {
     help_btn->connect("pressed", Callable(this, "_on_help_pressed"));
     top_bar->add_child(help_btn);
 
+    studio_tabs_ = memnew(TabContainer);
+    studio_tabs_->set_v_size_flags(SIZE_EXPAND_FILL);
+    studio_tabs_->set_h_size_flags(SIZE_EXPAND_FILL);
+    add_child(studio_tabs_);
+
+    // Tab 0: Volumes & Spline Cages
+    scaffold_editor_ = memnew(ScaffoldTreeEditor);
+    scaffold_editor_->set_name("Volumes & Cages");
+    studio_tabs_->add_child(scaffold_editor_);
+
+    // Tab 1: Joints & Sockets
+    socket_editor_ = memnew(SocketJointEditor);
+    socket_editor_->set_name("Joints & Sockets");
+    studio_tabs_->add_child(socket_editor_);
+
+    // Tab 2: Proportion Rulers DAG
+    ruler_editor_ = memnew(ProportionRulerEditor);
+    ruler_editor_->set_name("Proportion Rulers");
+    studio_tabs_->add_child(ruler_editor_);
+
+    // Tab 3: Constraints, Couplings, Landmarks & Bridges
+    rules_editor_ = memnew(ConstraintRulesEditor);
+    rules_editor_->set_name("Constraints");
+    studio_tabs_->add_child(rules_editor_);
+
+    // Tab 4: Gallery Banks (Existing Loomis Preset Browser)
+    auto *banks_box = memnew(VBoxContainer);
+    banks_box->set_name("Gallery Banks");
+    banks_box->add_theme_constant_override("separation", 6);
+    studio_tabs_->add_child(banks_box);
+
     bank_tabs_ = memnew(TabBar);
     bank_tabs_->add_tab("ScaffoldBank");
     bank_tabs_->add_tab("TopologyBank");
@@ -86,11 +119,11 @@ void BodyPlanAuthoringControl::_build_ui() {
     bank_tabs_->add_tab("DetailBank");
     domain_tool::stamp_ui_selector(bank_tabs_, "characters.banks.tabs");
     bank_tabs_->connect("tab_changed", Callable(this, "_on_bank_tab_changed"));
-    add_child(bank_tabs_);
+    banks_box->add_child(bank_tabs_);
 
     auto *search_row = memnew(HBoxContainer);
     search_row->add_theme_constant_override("separation", 6);
-    add_child(search_row);
+    banks_box->add_child(search_row);
 
     search_edit_ = memnew(LineEdit);
     search_edit_->set_placeholder("Filter presets by name or tag (e.g. loomis, asaro, horn, avian)...");
@@ -111,12 +144,12 @@ void BodyPlanAuthoringControl::_build_ui() {
     preset_list_->set_v_size_flags(SIZE_EXPAND_FILL);
     domain_tool::stamp_ui_selector(preset_list_, "characters.banks.preset_list");
     preset_list_->connect("item_selected", Callable(this, "_on_preset_selected"));
-    add_child(preset_list_);
+    banks_box->add_child(preset_list_);
 
     preset_desc_lbl_ = memnew(Label);
     preset_desc_lbl_->set_autowrap_mode(TextServer::AUTOWRAP_WORD_SMART);
     preset_desc_lbl_->add_theme_color_override("font_color", Color(0.75f, 0.88f, 1.0f));
-    add_child(preset_desc_lbl_);
+    banks_box->add_child(preset_desc_lbl_);
 
     plan_summary_lbl_ = memnew(Label);
     plan_summary_lbl_->set_autowrap_mode(TextServer::AUTOWRAP_WORD_SMART);
@@ -149,6 +182,10 @@ void BodyPlanAuthoringControl::set_body_plan(const Ref<BodyPlanResource> &p_plan
         }
         if (!body_plan_->is_connected("changed", cb)) body_plan_->connect("changed", cb);
     }
+    if (scaffold_editor_) scaffold_editor_->set_body_plan(body_plan_);
+    if (socket_editor_) socket_editor_->set_body_plan(body_plan_);
+    if (ruler_editor_) ruler_editor_->set_body_plan(body_plan_);
+    if (rules_editor_) rules_editor_->set_body_plan(body_plan_);
     _refresh_plan_summary();
 }
 
@@ -220,6 +257,7 @@ void BodyPlanAuthoringControl::_on_apply_preset_pressed() {
 void BodyPlanAuthoringControl::_on_starter_humanoid_pressed()  { if (body_plan_.is_valid()) body_plan_->setup_loomis_humanoid_plan(); }
 void BodyPlanAuthoringControl::_on_starter_quadruped_pressed() { if (body_plan_.is_valid()) body_plan_->setup_loomis_quadruped_plan(); }
 void BodyPlanAuthoringControl::_on_starter_avian_pressed()     { if (body_plan_.is_valid()) body_plan_->setup_loomis_avian_plan(); }
+void BodyPlanAuthoringControl::_on_starter_ideal_male_8h_pressed() { if (body_plan_.is_valid()) body_plan_->setup_loomis_ideal_male_8h_plan(); }
 
 void BodyPlanAuthoringControl::_on_help_pressed() {
     domain_tool::request_control_help(this, tool_context_, get_domain_tool_id());

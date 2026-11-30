@@ -25,6 +25,8 @@
 #include "editor/spline_4d_resource_inspector.h"
 #include "editor/spline_2d_viewport_editor.h"
 #include "spline_3d/spline_3d_gizmo.h"
+#include "spline_3d/spline_cage_gizmo.h"
+#include "spline_3d/csg_spline_gizmo.h"
 #include "spline_3d/spline_extrude_mesh_3d.h"
 #include "spline_3d/spline_multi_mesh_3d.h"
 #include "spline_3d/spline_zone_3d.h"
@@ -61,6 +63,8 @@ private:
 
     // Active 3D Viewport Gizmo Plugins (3D, 4D, Extrude, Scatter & Corridor)
     godot::Ref<Spline3DGizmo> spline_3d_gizmo;
+    godot::Ref<SplineCageGizmo> spline_cage_gizmo;
+    godot::Ref<CSGSplineGizmo> csg_spline_gizmo;
     godot::Ref<Spline4DGizmo> spline_4d_gizmo;
     godot::Ref<SplineExtrudeGizmo> spline_extrude_gizmo;
     godot::Ref<SplineScatterGizmo> spline_scatter_gizmo;

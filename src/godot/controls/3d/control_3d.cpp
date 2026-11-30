@@ -374,7 +374,7 @@ void Control3D::_process(double p_delta) {
 
     const int32_t bs_count = mesh_instance_->get_blend_shape_count();
     for (int32_t i = 0; i < bs_count; ++i) {
-        const String bs_name = mesh_instance_->get_mesh()->get_blend_shape_name(i);
+        const String bs_name = mesh_instance_->get_mesh()->_get_blend_shape_name(i);
         const float goal = targets.has(bs_name) ? static_cast<float>(targets[bs_name]) : 0.0f;
         const float cur = mesh_instance_->get_blend_shape_value(i);
         if (std::abs(goal - cur) > 1e-4f) {

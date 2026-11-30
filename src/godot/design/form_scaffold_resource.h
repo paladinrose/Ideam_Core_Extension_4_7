@@ -13,6 +13,8 @@
 #include "proportion_ruler_resource.h"
 #include "../../core/design/form_scaffold.h"
 #include "../splines/spline_3d/spline_3d_resource.h"
+#include "../splines/spline_3d/spline_cage_volume_resource.h"
+#include <godot_cpp/templates/hash_map.hpp>
 #include "../utilities/ideam_undo_redo.h"
 
 #include <godot_cpp/classes/array_mesh.hpp>
@@ -53,8 +55,12 @@ private:
     godot::StringName help_topic_id_;
     godot::PackedStringArray semantic_tags_;
 
+    mutable godot::HashMap<int, godot::Ref<SplineCageVolumeResource>> node_cages_;
+
     void _on_dependency_changed();
+    void _on_node_cage_changed(int p_node_id);
     void _sync_from_dependencies();
+    void _clear_node_cages();
 
 protected:
     static void _bind_methods();
@@ -101,8 +107,48 @@ public:
     [[nodiscard]] godot::Vector3 get_node_local_offset(int p_node_id) const;
     void set_node_local_offset(int p_node_id, const godot::Vector3 &p_offset);
     void commit_set_node_local_offset(int p_node_id, const godot::Vector3 &p_offset);
+
+    // --- Biological Symmetry Lockstep & Container Role API (Phase 6) ---
+    void set_bilateral_symmetry_enabled(bool p_enabled);
+    [[nodiscard]] bool is_bilateral_symmetry_enabled() const noexcept { return core_scaffold_.is_bilateral_symmetry_enabled(); }
+    [[nodiscard]] int get_node_symmetry_partner_id(int p_node_id) const;
+    void bind_symmetry_pair(int p_node_a, int p_node_b);
+    void auto_detect_symmetry_pairs();
+    void set_node_container_role(int p_node_id, int p_role);
+    void set_node_local_offset_symmetrical(int p_node_id, const godot::Vector3 &p_offset, bool p_mirror_partner = true);
+    void commit_set_node_local_offset_symmetrical(int p_node_id, const godot::Vector3 &p_offset, bool p_mirror_partner = true);
+    bool mirror_node_spline_cage_to_partner(int p_node_id);
     [[nodiscard]] godot::Vector3 get_node_world_position(int p_node_id) const;
+    [[nodiscard]] godot::Transform3D get_node_world_transform(int p_node_id) const;
     [[nodiscard]] godot::String get_node_name(int p_node_id) const;
+
+    // --- Spline-Cage Volume Promotion & Live Editing (Phase 1) ---
+    bool convert_node_to_spline_cage(int p_node_id, int p_meridians = 4, int p_latitudes = 1);
+    [[nodiscard]] bool is_node_spline_cage(int p_node_id) const;
+    [[nodiscard]] godot::Ref<SplineCageVolumeResource> get_node_spline_cage(int p_node_id) const;
+    void set_node_spline_cage(int p_node_id, const godot::Ref<SplineCageVolumeResource> &p_cage);
+    void sync_node_cage_to_core(int p_node_id);
+
+    // --- From-Scratch Authoring CRUD API (Phase 4) ---
+    void clear_scaffold();
+    int add_scaffold_node(
+        const godot::String &p_name,
+        int p_parent_id = -1,
+        int p_primitive_type = 2,
+        const godot::Vector3 &p_local_offset = godot::Vector3(),
+        const godot::Vector3 &p_half_extents = godot::Vector3(0.15f, 0.20f, 0.15f)
+    );
+    bool remove_scaffold_node(int p_node_id);
+    bool reparent_scaffold_node(int p_node_id, int p_new_parent_id);
+    int duplicate_node_mirrored_x(int p_node_id);
+    void set_node_name(int p_node_id, const godot::String &p_name);
+    void set_node_primitive_type(int p_node_id, int p_primitive_type);
+    void set_node_half_extents(int p_node_id, const godot::Vector3 &p_half_extents);
+    void set_node_mass_and_support(int p_node_id, real_t p_mass_weight, bool p_is_ground_support);
+    void set_node_socket_config(int p_node_id, int p_binding_mode, int p_axis_index, real_t p_lower_deg, real_t p_upper_deg);
+    void bind_node_ruler_axis(int p_node_id, int p_axis, int p_ruler_node_id, real_t p_multiplier = static_cast<real_t>(0.5));
+    [[nodiscard]] godot::Dictionary get_node_info(int p_node_id) const;
+    [[nodiscard]] godot::TypedArray<godot::Dictionary> get_all_nodes_info() const;
 
     // --- Curvilinear Anchoring, Balance, Mesh & Skeleton Plan ---
     [[nodiscard]] godot::Transform3D sample_scaffold_frame(int p_node_id, real_t p_u, real_t p_v) const;

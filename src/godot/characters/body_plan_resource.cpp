@@ -1,4 +1,5 @@
 #include "body_plan_resource.h"
+#include "../../core/characters/loomis_ideal_male_builder.h"
 
 #include <godot_cpp/core/class_db.hpp>
 #include <godot_cpp/variant/callable.hpp>
@@ -13,6 +14,7 @@ void BodyPlanResource::_bind_methods() {
     BIND_ENUM_CONSTANT(BODY_PLAN_HUMANOID);
     BIND_ENUM_CONSTANT(BODY_PLAN_QUADRUPED);
     BIND_ENUM_CONSTANT(BODY_PLAN_AVIAN);
+    BIND_ENUM_CONSTANT(BODY_PLAN_IDEAL_MALE_8H);
 
     ADD_GROUP("Body Plan Schema", "");
 
@@ -23,7 +25,7 @@ void BodyPlanResource::_bind_methods() {
     ClassDB::bind_method(D_METHOD("set_archetype_preset", "preset"), &BodyPlanResource::set_archetype_preset);
     ClassDB::bind_method(D_METHOD("get_archetype_preset"), &BodyPlanResource::get_archetype_preset);
     ADD_PROPERTY(
-        PropertyInfo(Variant::INT, "archetype_preset", PROPERTY_HINT_ENUM, "Loomis Humanoid:0,Loomis Quadruped:1,Loomis Avian:2"),
+        PropertyInfo(Variant::INT, "archetype_preset", PROPERTY_HINT_ENUM, "Loomis Humanoid:0,Loomis Quadruped:1,Loomis Avian:2,Loomis Ideal Male 8H:3"),
         "set_archetype_preset",
         "get_archetype_preset"
     );
@@ -114,6 +116,7 @@ void BodyPlanResource::_bind_methods() {
     ClassDB::bind_method(D_METHOD("setup_loomis_humanoid_plan"), &BodyPlanResource::setup_loomis_humanoid_plan);
     ClassDB::bind_method(D_METHOD("setup_loomis_quadruped_plan"), &BodyPlanResource::setup_loomis_quadruped_plan);
     ClassDB::bind_method(D_METHOD("setup_loomis_avian_plan"), &BodyPlanResource::setup_loomis_avian_plan);
+    ClassDB::bind_method(D_METHOD("setup_loomis_ideal_male_8h_plan"), &BodyPlanResource::setup_loomis_ideal_male_8h_plan);
     ClassDB::bind_method(D_METHOD("_on_scaffold_changed"), &BodyPlanResource::_on_scaffold_changed);
 }
 
@@ -149,6 +152,7 @@ void BodyPlanResource::set_archetype_preset(BodyPlanArchetypePreset p_preset) {
     switch (p_preset) {
         case BODY_PLAN_QUADRUPED: setup_loomis_quadruped_plan(); break;
         case BODY_PLAN_AVIAN:     setup_loomis_avian_plan(); break;
+        case BODY_PLAN_IDEAL_MALE_8H: setup_loomis_ideal_male_8h_plan(); break;
         case BODY_PLAN_HUMANOID:
         default:                  setup_loomis_humanoid_plan(); break;
     }
@@ -558,6 +562,20 @@ void BodyPlanResource::setup_loomis_avian_plan() {
     godot::Ref<FormScaffoldResource> sc;
     sc.instantiate();
     sc->setup_loomis_avian(0.22f);
+    set_base_scaffold(sc);
+}
+
+void BodyPlanResource::setup_loomis_ideal_male_8h_plan() {
+    preset_ = BODY_PLAN_IDEAL_MALE_8H;
+    core_plan_ = core::LoomisIdealMaleBuilder::create_ideal_male_8h_body_plan(0.225f);
+    godot::Ref<FormScaffoldResource> sc;
+    sc.instantiate();
+    sc->get_core_scaffold_mut() = core_plan_.get_base_scaffold();
+    godot::Ref<ProportionRulerGraphResource> rg;
+    rg.instantiate();
+    rg->get_core_graph_mut() = core_plan_.get_base_scaffold().get_ruler_graph();
+    sc->set_ruler_graph(rg);
+    sc->get_core_scaffold_mut().evaluate();
     set_base_scaffold(sc);
 }
 

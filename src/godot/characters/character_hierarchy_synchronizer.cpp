@@ -1,8 +1,10 @@
 #include "character_hierarchy_synchronizer.h"
 
 #include "loomis_character_node_3d.h"
+#include "../design/bio_containers_3d.h"
 #include "../design/container_3d.h"
 #include "../design/socket_3d.h"
+#include "../design/symmetrical_container_3d.h"
 
 #include <godot_cpp/classes/engine.hpp>
 #include <godot_cpp/classes/mesh_instance3d.hpp>
@@ -95,6 +97,7 @@ void CharacterHierarchySynchronizer::synchronize(
 
     auto plan = inst->get_body_plan();
     const auto evaluated = inst->get_core_instance().evaluate_stack(plan->get_core_plan(), 3u);
+    const bool details_enabled = inst->get_details_enabled();
 
     std::unordered_map<uint32_t, const core::ScaffoldNodeEntry *> scaffold_map;
     for (const auto &sn : evaluated.evaluated_scaffold.nodes()) {
@@ -102,7 +105,7 @@ void CharacterHierarchySynchronizer::synchronize(
     }
 
     // ------------------------------------------------------------------------
-    // 1. Scaffold/ (ProportionContainer3D + per-joint Socket3D children)
+    // 1. Scaffold/ (ProportionContainer3D -> optional SymmetricalContainer3D -> Socket3D + sub-containers)
     // ------------------------------------------------------------------------
     auto *scaffold_root = godot::Object::cast_to<ProportionContainer3D>(
         _find_managed_child(p_owner_node, "scaffold_root")
@@ -120,13 +123,45 @@ void CharacterHierarchySynchronizer::synchronize(
         scaffold_root->set_ruler_graph(plan->get_base_scaffold()->get_ruler_graph());
     }
 
+    const bool use_sym_container = evaluated.evaluated_scaffold.is_bilateral_symmetry_enabled();
+    godot::Node *socket_parent = scaffold_root;
+    SymmetricalContainer3D *sym_root = nullptr;
+    std::unordered_set<std::string> active_scaffold_root_ids;
+
+    if (use_sym_container) {
+        active_scaffold_root_ids.insert("scaffold_sym_root");
+        sym_root = godot::Object::cast_to<SymmetricalContainer3D>(
+            _find_managed_child(scaffold_root, "scaffold_sym_root")
+        );
+        if (!sym_root) {
+            sym_root = memnew(SymmetricalContainer3D);
+            sym_root->set_name("BilateralSymmetry");
+            sym_root->set_meta(META_MANAGED_ID, godot::String("scaffold_sym_root"));
+            sym_root->set_auto_refit_children(false);
+            scaffold_root->add_child(sym_root);
+        }
+        _assign_scene_owner(p_owner_node, sym_root);
+
+        const int sym_axis = static_cast<int>(evaluated.evaluated_scaffold.get_symmetry_axis());
+        sym_root->set_symmetry_mode(static_cast<SymmetryContainerMode>(sym_axis)); // 0=BILATERAL_X, 1=BILATERAL_Y, 2=BILATERAL_Z
+        // Details toggle gates bilateral lockstep: locked when Details is OFF, unlocked when Details is ON.
+        sym_root->set_symmetry_locked(!details_enabled);
+        socket_parent = sym_root;
+    }
+
     std::unordered_set<std::string> active_socket_ids;
+    std::unordered_map<uint32_t, godot::String> socket_names_by_id;
+    std::unordered_map<uint32_t, godot::String> subcontainer_names_by_id;
+
     for (const auto &sn : evaluated.evaluated_scaffold.nodes()) {
         const std::string id_str = "scaffold_socket_" + std::to_string(sn.node_id);
         active_socket_ids.insert(id_str);
+        if (!use_sym_container) {
+            active_scaffold_root_ids.insert(id_str);
+        }
         const godot::String managed_id = godot::String::utf8(id_str.c_str());
 
-        auto *sock = godot::Object::cast_to<Socket3D>(_find_managed_child(scaffold_root, managed_id));
+        auto *sock = godot::Object::cast_to<Socket3D>(_find_managed_child(socket_parent, managed_id));
         if (!sock) {
             sock = memnew(Socket3D);
             const godot::String node_name = sn.name.empty()
@@ -134,9 +169,10 @@ void CharacterHierarchySynchronizer::synchronize(
                 : (godot::String::utf8(sn.name.c_str()) + godot::String("_Socket"));
             sock->set_name(node_name);
             sock->set_meta(META_MANAGED_ID, managed_id);
-            scaffold_root->add_child(sock);
+            socket_parent->add_child(sock);
         }
         _assign_scene_owner(p_owner_node, sock);
+        socket_names_by_id[sn.node_id] = sock->get_name();
 
         sock->set_transform(glm4_to_gd(sn.world_transform));
         sock->set_clearance_extents(godot::Vector3(
@@ -147,8 +183,91 @@ void CharacterHierarchySynchronizer::synchronize(
         sock->set_physics_binding_mode(static_cast<int>(sn.socket.physics_binding_mode));
         sock->set_joint_limit_lower(sn.socket.joint_limit_lower);
         sock->set_joint_limit_upper(sn.socket.joint_limit_upper);
+
+        // Reconcile specialized biological sub-container attached to this socket (e.g. RadialContainer3D for hand fingers)
+        std::unordered_set<std::string> active_sub_ids;
+        if (sn.container_role == core::ScaffoldContainerRole::CONTAINER_ROLE_RADIAL) {
+            const std::string sub_id_str = "scaffold_radial_" + std::to_string(sn.node_id);
+            active_sub_ids.insert(sub_id_str);
+            const godot::String sub_mid = godot::String::utf8(sub_id_str.c_str());
+            auto *rad = godot::Object::cast_to<RadialContainer3D>(_find_managed_child(sock, sub_mid));
+            if (!rad) {
+                rad = memnew(RadialContainer3D);
+                const godot::String base_name = sn.name.empty()
+                    ? (godot::String("Radial_") + godot::String::num_int64(sn.node_id))
+                    : (godot::String::utf8(sn.name.c_str()) + godot::String("_Radial"));
+                rad->set_name(base_name);
+                rad->set_meta(META_MANAGED_ID, sub_mid);
+                sock->add_child(rad);
+            }
+            _assign_scene_owner(p_owner_node, rad);
+            const bool is_right = core::is_right_side_name(sn.name);
+            rad->set_auto_refit_children(false);
+            if (sn.radial_radius > 0.0f) {
+                rad->set_radius(static_cast<real_t>(sn.radial_radius));
+            }
+            rad->set_arc_angle_degrees(static_cast<real_t>(sn.radial_arc_deg));
+            rad->set_start_angle_degrees(static_cast<real_t>(
+                is_right ? (180.0f - sn.radial_start_deg) : sn.radial_start_deg
+            ));
+            rad->set_mirror_arc_direction(is_right);
+            rad->set_auto_refit_children(true);
+            subcontainer_names_by_id[sn.node_id] = rad->get_name();
+        } else if (sn.container_role == core::ScaffoldContainerRole::CONTAINER_ROLE_CHAIN) {
+            const std::string sub_id_str = "scaffold_chain_" + std::to_string(sn.node_id);
+            active_sub_ids.insert(sub_id_str);
+            const godot::String sub_mid = godot::String::utf8(sub_id_str.c_str());
+            auto *chain = godot::Object::cast_to<ChainContainer3D>(_find_managed_child(sock, sub_mid));
+            if (!chain) {
+                chain = memnew(ChainContainer3D);
+                const godot::String base_name = sn.name.empty()
+                    ? (godot::String("Chain_") + godot::String::num_int64(sn.node_id))
+                    : (godot::String::utf8(sn.name.c_str()) + godot::String("_Chain"));
+                chain->set_name(base_name);
+                chain->set_meta(META_MANAGED_ID, sub_mid);
+                sock->add_child(chain);
+            }
+            _assign_scene_owner(p_owner_node, chain);
+            subcontainer_names_by_id[sn.node_id] = chain->get_name();
+        } else if (sn.container_role == core::ScaffoldContainerRole::CONTAINER_ROLE_BRANCHING) {
+            const std::string sub_id_str = "scaffold_branch_" + std::to_string(sn.node_id);
+            active_sub_ids.insert(sub_id_str);
+            const godot::String sub_mid = godot::String::utf8(sub_id_str.c_str());
+            auto *branch = godot::Object::cast_to<BranchingContainer3D>(_find_managed_child(sock, sub_mid));
+            if (!branch) {
+                branch = memnew(BranchingContainer3D);
+                const godot::String base_name = sn.name.empty()
+                    ? (godot::String("Branch_") + godot::String::num_int64(sn.node_id))
+                    : (godot::String::utf8(sn.name.c_str()) + godot::String("_Branch"));
+                branch->set_name(base_name);
+                branch->set_meta(META_MANAGED_ID, sub_mid);
+                sock->add_child(branch);
+            }
+            _assign_scene_owner(p_owner_node, branch);
+            subcontainer_names_by_id[sn.node_id] = branch->get_name();
+        }
+        prune_orphaned_managed_children(sock, active_sub_ids);
     }
-    prune_orphaned_managed_children(scaffold_root, active_socket_ids);
+
+    if (use_sym_container && sym_root) {
+        prune_orphaned_managed_children(sym_root, active_socket_ids);
+        // Register explicit bilateral pairs for both sockets and any nested biological sub-containers.
+        for (const auto &sn : evaluated.evaluated_scaffold.nodes()) {
+            if (sn.symmetry_pair_id != 0xFFFFFFFFu && sn.node_id < sn.symmetry_pair_id) {
+                auto it_a = socket_names_by_id.find(sn.node_id);
+                auto it_b = socket_names_by_id.find(sn.symmetry_pair_id);
+                if (it_a != socket_names_by_id.end() && it_b != socket_names_by_id.end()) {
+                    sym_root->register_symmetry_pair(it_a->second, it_b->second);
+                }
+                auto sub_a = subcontainer_names_by_id.find(sn.node_id);
+                auto sub_b = subcontainer_names_by_id.find(sn.symmetry_pair_id);
+                if (sub_a != subcontainer_names_by_id.end() && sub_b != subcontainer_names_by_id.end()) {
+                    sym_root->register_symmetry_pair(sub_a->second, sub_b->second);
+                }
+            }
+        }
+    }
+    prune_orphaned_managed_children(scaffold_root, active_scaffold_root_ids);
 
     // ------------------------------------------------------------------------
     // 2. Topology/ (Separable per-part MeshInstance3D nodes with seamless seam normals)
@@ -209,7 +328,6 @@ void CharacterHierarchySynchronizer::synchronize(
         landmark_frame_map[lf.landmark_id].push_back(&lf);
     }
 
-    const bool details_enabled = inst->get_details_enabled();
     const auto &feature_overrides = inst->get_core_instance().detail_overrides().feature_overrides;
 
     std::unordered_set<std::string> active_feature_ids;

@@ -29,6 +29,9 @@ private:
     godot::Button *btn_new_nurbs_   = nullptr;
     godot::Button *btn_new_coons_   = nullptr;
     godot::Button *btn_new_network_ = nullptr;
+    godot::Button *btn_new_loft_    = nullptr;
+    godot::Button *btn_new_revolve_ = nullptr;
+    godot::Button *btn_new_birail_  = nullptr;
 
 protected:
     static void _bind_methods();
@@ -45,6 +48,9 @@ public:
     void _on_new_nurbs_pressed();
     void _on_new_coons_pressed();
     void _on_new_network_pressed();
+    void _on_new_loft_pressed();
+    void _on_new_revolve_pressed();
+    void _on_new_birail_pressed();
 
     static SurfacesComposer *get_or_create_shared_composer(godot::Control *p_owner = nullptr);
     static void open_surface_resource(

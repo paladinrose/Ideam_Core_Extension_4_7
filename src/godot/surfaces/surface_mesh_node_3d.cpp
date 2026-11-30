@@ -41,11 +41,31 @@ void SurfaceMeshNode3D::_bind_methods() {
         "get_surface_network"
     );
 
+    ClassDB::bind_method(D_METHOD("set_csg_spline_source", "path"), &SurfaceMeshNode3D::set_csg_spline_source);
+    ClassDB::bind_method(D_METHOD("get_csg_spline_source"), &SurfaceMeshNode3D::get_csg_spline_source);
+    ADD_PROPERTY(PropertyInfo(Variant::NODE_PATH, "csg_spline_source"), "set_csg_spline_source", "get_csg_spline_source");
+
     ADD_GROUP("Tessellation & Display", "");
 
     ClassDB::bind_method(D_METHOD("set_lod_level", "lod_level"), &SurfaceMeshNode3D::set_lod_level);
     ClassDB::bind_method(D_METHOD("get_lod_level"), &SurfaceMeshNode3D::get_lod_level);
     ADD_PROPERTY(PropertyInfo(Variant::INT, "lod_level", PROPERTY_HINT_RANGE, "0,3,1"), "set_lod_level", "get_lod_level");
+
+    ClassDB::bind_method(D_METHOD("set_csg_grid_resolution", "resolution"), &SurfaceMeshNode3D::set_csg_grid_resolution);
+    ClassDB::bind_method(D_METHOD("get_csg_grid_resolution"), &SurfaceMeshNode3D::get_csg_grid_resolution);
+    ADD_PROPERTY(PropertyInfo(Variant::INT, "csg_grid_resolution", PROPERTY_HINT_RANGE, "8,48,1"), "set_csg_grid_resolution", "get_csg_grid_resolution");
+
+    ClassDB::bind_method(D_METHOD("set_catmull_clark_iterations", "iterations"), &SurfaceMeshNode3D::set_catmull_clark_iterations);
+    ClassDB::bind_method(D_METHOD("get_catmull_clark_iterations"), &SurfaceMeshNode3D::get_catmull_clark_iterations);
+    ADD_PROPERTY(PropertyInfo(Variant::INT, "catmull_clark_iterations", PROPERTY_HINT_RANGE, "0,3,1"), "set_catmull_clark_iterations", "get_catmull_clark_iterations");
+
+    ClassDB::bind_method(D_METHOD("set_collider_bake_mode", "mode"), &SurfaceMeshNode3D::set_collider_bake_mode);
+    ClassDB::bind_method(D_METHOD("get_collider_bake_mode"), &SurfaceMeshNode3D::get_collider_bake_mode);
+    ADD_PROPERTY(
+        PropertyInfo(Variant::INT, "collider_bake_mode", PROPERTY_HINT_ENUM, "Concave Trimesh:0,Convex Hull:1,Compound CSG Hierarchy:2,Ragdoll Physical Bones:3"),
+        "set_collider_bake_mode",
+        "get_collider_bake_mode"
+    );
 
     ClassDB::bind_method(D_METHOD("set_show_control_cage", "show"), &SurfaceMeshNode3D::set_show_control_cage);
     ClassDB::bind_method(D_METHOD("get_show_control_cage"), &SurfaceMeshNode3D::get_show_control_cage);
@@ -65,6 +85,9 @@ void SurfaceMeshNode3D::_bind_methods() {
 
     ClassDB::bind_method(D_METHOD("get_built_mesh"), &SurfaceMeshNode3D::get_built_mesh);
     ClassDB::bind_method(D_METHOD("bake_concave_collision_shape"), &SurfaceMeshNode3D::bake_concave_collision_shape);
+    ClassDB::bind_method(D_METHOD("bake_convex_collision_shape"), &SurfaceMeshNode3D::bake_convex_collision_shape);
+    ClassDB::bind_method(D_METHOD("bake_collision_descriptors"), &SurfaceMeshNode3D::bake_collision_descriptors);
+    ClassDB::bind_method(D_METHOD("sync_colliders_to_body", "body"), &SurfaceMeshNode3D::sync_colliders_to_body);
     ClassDB::bind_method(D_METHOD("sample_world_frame", "patch_id", "u", "v"), &SurfaceMeshNode3D::sample_world_frame);
     ClassDB::bind_method(D_METHOD("rebuild_mesh"), &SurfaceMeshNode3D::rebuild_mesh);
     ClassDB::bind_method(D_METHOD("_on_surface_changed"), &SurfaceMeshNode3D::_on_surface_changed);
@@ -182,13 +205,97 @@ void SurfaceMeshNode3D::set_material_override(const godot::Ref<godot::Material> 
     }
 }
 
+void SurfaceMeshNode3D::set_csg_spline_source(const godot::NodePath &p_path) {
+    csg_spline_source_ = p_path;
+    rebuild_mesh();
+}
+
+void SurfaceMeshNode3D::set_csg_grid_resolution(int p_res) {
+    csg_grid_resolution_ = std::clamp(p_res, 8, 48);
+    rebuild_mesh();
+}
+
+void SurfaceMeshNode3D::set_catmull_clark_iterations(int p_iters) {
+    catmull_clark_iterations_ = std::clamp(p_iters, 0, 3);
+    rebuild_mesh();
+}
+
+void SurfaceMeshNode3D::set_collider_bake_mode(SplineColliderBakeMode p_mode) {
+    collider_bake_mode_ = p_mode;
+}
+
 void SurfaceMeshNode3D::rebuild_mesh() {
-    if (surface_network_.is_valid() && surface_network_->get_patch_count() > 0) {
-        built_mesh_ = surface_network_->build_array_mesh(lod_level_);
-    } else if (surface_patch_.is_valid() && surface_patch_->is_patch_valid()) {
-        built_mesh_ = surface_patch_->build_array_mesh(lod_level_);
-    } else {
+    auto qmesh_to_array = [](const core::SurfaceQuadMesh3D<real_t> &p_qmesh) -> godot::Ref<godot::ArrayMesh> {
+        godot::Ref<godot::ArrayMesh> out;
+        out.instantiate();
+        if (p_qmesh.positions.empty() || p_qmesh.quads.empty()) return out;
+        const int64_t vc = static_cast<int64_t>(p_qmesh.positions.size());
+        godot::PackedVector3Array verts; verts.resize(vc);
+        godot::PackedVector3Array norms; norms.resize(vc);
+        godot::PackedVector2Array uvs;   uvs.resize(vc);
+        for (int64_t i = 0; i < vc; ++i) {
+            const auto &p = p_qmesh.positions[static_cast<size_t>(i)];
+            const auto &n = (static_cast<size_t>(i) < p_qmesh.normals.size()) ? p_qmesh.normals[static_cast<size_t>(i)] : glm::vec<3, real_t>(0, 1, 0);
+            const auto &u = (static_cast<size_t>(i) < p_qmesh.uvs.size()) ? p_qmesh.uvs[static_cast<size_t>(i)] : glm::vec<2, real_t>(0, 0);
+            verts.set(i, godot::Vector3(static_cast<float>(p.x), static_cast<float>(p.y), static_cast<float>(p.z)));
+            norms.set(i, godot::Vector3(static_cast<float>(n.x), static_cast<float>(n.y), static_cast<float>(n.z)));
+            uvs.set(i, godot::Vector2(static_cast<float>(u.x), static_cast<float>(u.y)));
+        }
+        const auto tris = p_qmesh.build_triangle_indices();
+        godot::PackedInt32Array idx; idx.resize(static_cast<int64_t>(tris.size()));
+        for (size_t i = 0u; i < tris.size(); ++i) idx.set(static_cast<int64_t>(i), static_cast<int32_t>(tris[i]));
+        godot::Array arrays;
+        arrays.resize(godot::Mesh::ARRAY_MAX);
+        arrays[godot::Mesh::ARRAY_VERTEX] = verts;
+        arrays[godot::Mesh::ARRAY_NORMAL] = norms;
+        arrays[godot::Mesh::ARRAY_TEX_UV] = uvs;
+        arrays[godot::Mesh::ARRAY_INDEX]  = idx;
+        out->add_surface_from_arrays(godot::Mesh::PRIMITIVE_TRIANGLES, arrays);
+        return out;
+    };
+
+    core::SurfaceQuadMesh3D<real_t> working_qmesh;
+    bool built_from_qmesh = false;
+
+    if (!csg_spline_source_.is_empty() && is_inside_tree()) {
+        if (auto *csg_node = godot::Object::cast_to<CSGSplineNode3D>(get_node_or_null(csg_spline_source_))) {
+            working_qmesh = core::DualContouring3D<real_t>::polygonize_csg_tree(
+                csg_node->get_compiled_tree(),
+                static_cast<uint32_t>(csg_grid_resolution_),
+                static_cast<uint8_t>(lod_level_),
+                0u
+            );
+            built_from_qmesh = !working_qmesh.positions.empty();
+        }
+    }
+
+    if (!built_from_qmesh && surface_network_.is_valid() && surface_network_->get_patch_count() > 0) {
+        if (catmull_clark_iterations_ > 0) {
+            working_qmesh = surface_network_->get_core_network().build_watertight_quad_mesh(static_cast<uint8_t>(lod_level_));
+            built_from_qmesh = !working_qmesh.positions.empty();
+        } else {
+            built_mesh_ = surface_network_->build_array_mesh(lod_level_);
+        }
+    } else if (!built_from_qmesh && surface_patch_.is_valid() && surface_patch_->is_patch_valid()) {
+        if (catmull_clark_iterations_ > 0) {
+            working_qmesh = surface_patch_->tessellate_core_quad_mesh(lod_level_, 0u);
+            built_from_qmesh = !working_qmesh.positions.empty();
+        } else {
+            built_mesh_ = surface_patch_->build_array_mesh(lod_level_);
+        }
+    } else if (!built_from_qmesh) {
         built_mesh_.unref();
+    }
+
+    if (built_from_qmesh) {
+        if (catmull_clark_iterations_ > 0) {
+            working_qmesh = core::SubdivisionSurface3D<real_t>::subdivide_catmull_clark(
+                working_qmesh,
+                static_cast<uint32_t>(catmull_clark_iterations_),
+                true
+            );
+        }
+        built_mesh_ = qmesh_to_array(working_qmesh);
     }
 
     if (mesh_instance_rid_.is_valid()) {
@@ -212,6 +319,35 @@ godot::Ref<godot::ConcavePolygonShape3D> SurfaceMeshNode3D::bake_concave_collisi
         shape->set_faces(faces);
     }
     return shape;
+}
+
+godot::Ref<godot::ConvexPolygonShape3D> SurfaceMeshNode3D::bake_convex_collision_shape() const {
+    return SplineColliderBuilder::build_convex_from_mesh(built_mesh_, true, true);
+}
+
+godot::TypedArray<godot::Dictionary> SurfaceMeshNode3D::bake_collision_descriptors() const {
+    if (collider_bake_mode_ == COLLIDER_COMPOUND_HIERARCHY && !csg_spline_source_.is_empty() && is_inside_tree()) {
+        if (auto *csg_node = godot::Object::cast_to<CSGSplineNode3D>(get_node_or_null(csg_spline_source_))) {
+            return SplineColliderBuilder::build_compound_from_csg_hierarchy(csg_node);
+        }
+    }
+
+    godot::TypedArray<godot::Dictionary> out;
+    godot::Ref<godot::Shape3D> shape = (collider_bake_mode_ == COLLIDER_CONVEX_HULL)
+        ? godot::Ref<godot::Shape3D>(bake_convex_collision_shape())
+        : godot::Ref<godot::Shape3D>(bake_concave_collision_shape());
+    if (shape.is_valid()) {
+        godot::Dictionary d;
+        d["name"]      = godot::String(get_name()) + "_Collider";
+        d["shape"]     = shape;
+        d["transform"] = godot::Transform3D();
+        out.append(d);
+    }
+    return out;
+}
+
+int SurfaceMeshNode3D::sync_colliders_to_body(godot::PhysicsBody3D *p_body) const {
+    return SplineColliderBuilder::sync_descriptors_to_physics_body(p_body, bake_collision_descriptors());
 }
 
 godot::Transform3D SurfaceMeshNode3D::sample_world_frame(int p_patch_id, real_t p_u, real_t p_v) const {

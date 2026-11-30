@@ -195,6 +195,10 @@
 #include "godot/characters/body_plan_resource.h"
 #include "godot/characters/character_gallery_bank_resource.h"
 #include "godot/characters/ui/body_plan_authoring_control.h"
+#include "godot/characters/ui/scaffold_tree_editor.h"
+#include "godot/characters/ui/socket_joint_editor.h"
+#include "godot/characters/ui/proportion_ruler_editor.h"
+#include "godot/characters/ui/constraint_rules_editor.h"
 #include "godot/characters/ui/character_generator_control.h"
 #include "godot/design/ui/blueprint_editor_control.h"
 #include "godot/design/ui/design_composer.h"
@@ -235,6 +239,12 @@
 #include "godot/splines/spline_3d/spline_node3d.h"
 #include "godot/splines/spline_3d/spline_3d_control.h"
 #include "godot/splines/spline_3d/spline_3d_gizmo.h"
+#include "godot/splines/spline_3d/spline_cage_volume_resource.h"
+#include "godot/splines/spline_3d/spline_cage_node_3d.h"
+#include "godot/splines/spline_3d/spline_cage_gizmo.h"
+#include "godot/splines/spline_3d/csg_spline_node_3d.h"
+#include "godot/splines/spline_3d/csg_spline_gizmo.h"
+#include "godot/splines/ui/spline_csg_bridge_control.h"
 #include "godot/splines/spline_3d/spline_extrude_mesh_3d.h"
 #include "godot/splines/spline_3d/spline_multi_mesh_3d.h"
 #include "godot/splines/spline_3d/spline_zone_3d.h"
@@ -259,6 +269,8 @@
 #include "godot/surfaces/surface_patch_resource.h"
 #include "godot/surfaces/nurbs_patch_3d_resource.h"
 #include "godot/surfaces/coons_patch_3d_resource.h"
+#include "godot/surfaces/cad_surface_resources.h"
+#include "godot/surfaces/spline_collider_builder.h"
 #include "godot/surfaces/surface_network_resource.h"
 #include "godot/surfaces/surface_mesh_node_3d.h"
 #include "godot/surfaces/ui/surface_patch_control.h"
@@ -326,6 +338,9 @@
 #include "godot/design/style_3d_resource.h"
 #include "godot/design/socket_3d.h"
 #include "godot/design/container_3d.h"
+#include "godot/design/symmetrical_container_3d.h"
+#include "godot/design/bio_containers_3d.h"
+#include "godot/design/metamorphic_container_3d.h"
 #include "godot/design/parametric_assembly_resource.h"
 #include "godot/design/blueprint_resource.h"
 #include "godot/design/editor/design_inspector.h"
@@ -691,6 +706,10 @@ void initialize_ideam_core_module(ModuleInitializationLevel p_level) {
         GDREGISTER_CLASS(ideam::godot_ext::LoomisCharacterNode3D);
         GDREGISTER_CLASS(ideam::godot_ext::CharacterGalleryBankResource);
         GDREGISTER_CLASS(ideam::godot_ext::BodyPlanAuthoringControl);
+        GDREGISTER_CLASS(ideam::godot_ext::ScaffoldTreeEditor);
+        GDREGISTER_CLASS(ideam::godot_ext::SocketJointEditor);
+        GDREGISTER_CLASS(ideam::godot_ext::ProportionRulerEditor);
+        GDREGISTER_CLASS(ideam::godot_ext::ConstraintRulesEditor);
         GDREGISTER_CLASS(ideam::godot_ext::CharacterGeneratorControl);
         GDREGISTER_CLASS(ideam::godot_ext::BlueprintPreviewSurface);
         GDREGISTER_CLASS(ideam::godot_ext::BlueprintEditorControl);
@@ -715,6 +734,7 @@ void initialize_ideam_core_module(ModuleInitializationLevel p_level) {
         GDREGISTER_CLASS(ideam::godot_ext::Spline1DResource);
         GDREGISTER_CLASS(ideam::godot_ext::Spline2DResource);
         GDREGISTER_CLASS(ideam::godot_ext::Spline3DResource);
+        GDREGISTER_CLASS(ideam::godot_ext::SplineCageVolumeResource);
         GDREGISTER_CLASS(ideam::godot_ext::Spline4DResource);
         GDREGISTER_CLASS(ideam::godot_ext::DataOrientedSplines);
         GDREGISTER_CLASS(ideam::godot_ext::SplineTaskHost);
@@ -724,12 +744,18 @@ void initialize_ideam_core_module(ModuleInitializationLevel p_level) {
         GDREGISTER_CLASS(ideam::godot_ext::SplinePolygon2D);
         GDREGISTER_CLASS(ideam::godot_ext::Spline2DProjector3D);
         GDREGISTER_CLASS(ideam::godot_ext::SplineNode3D);
+        GDREGISTER_CLASS(ideam::godot_ext::SplineCageNode3D);
+        GDREGISTER_CLASS(ideam::godot_ext::CSGSplineNode3D);
         GDREGISTER_CLASS(ideam::godot_ext::SplineExtrudeMesh3D);
 
         // --- Surfaces (NURBS, Coons/Gordon, Multi-Patch Networks, 3D Node & Tools UI) ---
         GDREGISTER_ABSTRACT_CLASS(ideam::godot_ext::SurfacePatchResource);
         GDREGISTER_CLASS(ideam::godot_ext::NurbsPatch3DResource);
         GDREGISTER_CLASS(ideam::godot_ext::CoonsPatch3DResource);
+        GDREGISTER_CLASS(ideam::godot_ext::LoftSurface3DResource);
+        GDREGISTER_CLASS(ideam::godot_ext::RevolveSurface3DResource);
+        GDREGISTER_CLASS(ideam::godot_ext::BirailSweepSurface3DResource);
+        GDREGISTER_CLASS(ideam::godot_ext::SplineColliderBuilder);
         GDREGISTER_CLASS(ideam::godot_ext::SurfaceNetworkResource);
         GDREGISTER_CLASS(ideam::godot_ext::SurfaceMeshNode3D);
         GDREGISTER_CLASS(ideam::godot_ext::SurfacePatchControl);
@@ -748,6 +774,7 @@ void initialize_ideam_core_module(ModuleInitializationLevel p_level) {
         GDREGISTER_CLASS(ideam::godot_ext::Spline2DCanvas);
         GDREGISTER_CLASS(ideam::godot_ext::Spline2DControl);
         GDREGISTER_CLASS(ideam::godot_ext::Spline3DControl);
+        GDREGISTER_CLASS(ideam::godot_ext::SplineCSGBridgeControl);
         GDREGISTER_CLASS(ideam::godot_ext::Spline4DWChannelCanvas);
         GDREGISTER_CLASS(ideam::godot_ext::Spline4DControl);
         GDREGISTER_CLASS(ideam::godot_ext::ColorSplineWheelCanvas);
@@ -823,12 +850,19 @@ void initialize_ideam_core_module(ModuleInitializationLevel p_level) {
         GDREGISTER_CLASS(ideam::godot_ext::RadialContainer3D);
         GDREGISTER_CLASS(ideam::godot_ext::SplineContainer3D);
         GDREGISTER_CLASS(ideam::godot_ext::ProportionContainer3D);
+        GDREGISTER_CLASS(ideam::godot_ext::SymmetricalContainer3D);
+        GDREGISTER_CLASS(ideam::godot_ext::ChainContainer3D);
+        GDREGISTER_CLASS(ideam::godot_ext::BranchingContainer3D);
+        GDREGISTER_CLASS(ideam::godot_ext::MetamorphicMutationResource);
+        GDREGISTER_CLASS(ideam::godot_ext::MetamorphicContainer3D);
         GDREGISTER_CLASS(ideam::godot_ext::Socket3DGizmo);
         GDREGISTER_CLASS(ideam::godot_ext::CharacterScaffoldGizmo);
         GDREGISTER_CLASS(ideam::godot_ext::CharacterTopologyGizmo);
         GDREGISTER_CLASS(ideam::godot_ext::CharacterFeatureGizmo);
         // Trans-Environment Migrated & Domain IdeamGizmos (Runtime + Editor)
         GDREGISTER_CLASS(ideam::godot_ext::Spline3DGizmo);
+        GDREGISTER_CLASS(ideam::godot_ext::SplineCageGizmo);
+        GDREGISTER_CLASS(ideam::godot_ext::CSGSplineGizmo);
         GDREGISTER_CLASS(ideam::godot_ext::Spline4DGizmo);
         GDREGISTER_CLASS(ideam::godot_ext::SplineExtrudeGizmo);
         GDREGISTER_CLASS(ideam::godot_ext::SplineScatterGizmo);

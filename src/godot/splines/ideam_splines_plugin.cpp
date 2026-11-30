@@ -86,6 +86,14 @@ void IdeamSplinesPlugin::_enter_tree() {
     spline_3d_gizmo->set_tool_context(ctx);
     register_ideam_gizmo(spline_3d_gizmo);
 
+    spline_cage_gizmo.instantiate();
+    spline_cage_gizmo->set_tool_context(ctx);
+    register_ideam_gizmo(spline_cage_gizmo);
+
+    csg_spline_gizmo.instantiate();
+    csg_spline_gizmo->set_tool_context(ctx);
+    register_ideam_gizmo(csg_spline_gizmo);
+
     spline_4d_gizmo.instantiate();
     spline_4d_gizmo->set_tool_context(ctx);
     register_ideam_gizmo(spline_4d_gizmo);
@@ -220,6 +228,8 @@ void IdeamSplinesPlugin::_exit_tree() {
     spline_scatter_gizmo.unref();
     spline_extrude_gizmo.unref();
     spline_4d_gizmo.unref();
+    csg_spline_gizmo.unref();
+    spline_cage_gizmo.unref();
     spline_3d_gizmo.unref();
 
     if (spline_tween_inspector.is_valid()) {
@@ -251,6 +261,8 @@ void IdeamSplinesPlugin::_exit_tree() {
 
 void IdeamSplinesPlugin::_on_spline_3d_mode_changed(const godot::StringName &p_mode_id) {
     if (spline_3d_gizmo.is_valid()) spline_3d_gizmo->set_active_tool_mode(p_mode_id);
+    if (spline_cage_gizmo.is_valid()) spline_cage_gizmo->set_active_tool_mode(p_mode_id);
+    if (csg_spline_gizmo.is_valid()) csg_spline_gizmo->set_active_tool_mode(p_mode_id);
     if (spline_4d_gizmo.is_valid()) spline_4d_gizmo->set_active_tool_mode(p_mode_id);
     if (selected_spatial_node_id_ != 0u) {
         if (auto *n3d = godot::Object::cast_to<godot::Node3D>(godot::ObjectDB::get_instance(selected_spatial_node_id_))) {
@@ -267,7 +279,9 @@ bool IdeamSplinesPlugin::_handles(godot::Object *p_object) const {
            godot::Object::cast_to<SplineNode4D>(p_object) != nullptr ||
            godot::Object::cast_to<SplineExtrudeMesh3D>(p_object) != nullptr ||
            godot::Object::cast_to<SplineMultiMesh3D>(p_object) != nullptr ||
-           godot::Object::cast_to<SplineZone3D>(p_object) != nullptr;
+           godot::Object::cast_to<SplineZone3D>(p_object) != nullptr ||
+           godot::Object::cast_to<SplineCageNode3D>(p_object) != nullptr ||
+           godot::Object::cast_to<CSGSplineNode3D>(p_object) != nullptr;
 }
 
 void IdeamSplinesPlugin::_edit(godot::Object *p_object) {

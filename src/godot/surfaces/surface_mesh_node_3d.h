@@ -21,6 +21,12 @@
 #include "nurbs_patch_3d_resource.h"
 #include "surface_network_resource.h"
 #include "surface_patch_resource.h"
+#include "cad_surface_resources.h"
+#include "spline_collider_builder.h"
+#include "../../core/surfaces/dual_contouring_3d.h"
+#include "../../core/surfaces/subdivision_surface_3d.h"
+#include "../splines/spline_3d/csg_spline_node_3d.h"
+#include <godot_cpp/variant/node_path.hpp>
 
 #include <godot_cpp/classes/array_mesh.hpp>
 #include <godot_cpp/classes/camera3d.hpp>
@@ -44,7 +50,11 @@ class SurfaceMeshNode3D : public godot::Node3D {
 private:
     godot::Ref<SurfacePatchResource> surface_patch_;
     godot::Ref<SurfaceNetworkResource> surface_network_;
-    int lod_level_ = 0;
+    godot::NodePath csg_spline_source_;
+    int lod_level_                = 0;
+    int csg_grid_resolution_      = 24;
+    int catmull_clark_iterations_ = 0;
+    SplineColliderBakeMode collider_bake_mode_ = COLLIDER_CONCAVE_TRIMESH;
     bool show_control_cage_ = true;
     bool show_normal_needles_ = false;
 
@@ -81,7 +91,22 @@ public:
     [[nodiscard]] godot::Ref<godot::Material> get_material_override() const { return material_override_; }
 
     [[nodiscard]] godot::Ref<godot::ArrayMesh> get_built_mesh() const { return built_mesh_; }
+    void set_csg_spline_source(const godot::NodePath &p_path);
+    [[nodiscard]] godot::NodePath get_csg_spline_source() const { return csg_spline_source_; }
+
+    void set_csg_grid_resolution(int p_res);
+    [[nodiscard]] int get_csg_grid_resolution() const noexcept { return csg_grid_resolution_; }
+
+    void set_catmull_clark_iterations(int p_iters);
+    [[nodiscard]] int get_catmull_clark_iterations() const noexcept { return catmull_clark_iterations_; }
+
+    void set_collider_bake_mode(SplineColliderBakeMode p_mode);
+    [[nodiscard]] SplineColliderBakeMode get_collider_bake_mode() const noexcept { return collider_bake_mode_; }
+
     [[nodiscard]] godot::Ref<godot::ConcavePolygonShape3D> bake_concave_collision_shape() const;
+    [[nodiscard]] godot::Ref<godot::ConvexPolygonShape3D> bake_convex_collision_shape() const;
+    [[nodiscard]] godot::TypedArray<godot::Dictionary> bake_collision_descriptors() const;
+    int sync_colliders_to_body(godot::PhysicsBody3D *p_body) const;
     [[nodiscard]] godot::Transform3D sample_world_frame(int p_patch_id, real_t p_u, real_t p_v) const;
 
     void rebuild_mesh();

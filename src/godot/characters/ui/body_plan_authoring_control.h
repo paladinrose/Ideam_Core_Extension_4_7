@@ -16,7 +16,12 @@
 #include <godot_cpp/classes/item_list.hpp>
 #include <godot_cpp/classes/label.hpp>
 #include <godot_cpp/classes/line_edit.hpp>
+#include "constraint_rules_editor.h"
+#include "proportion_ruler_editor.h"
+#include "scaffold_tree_editor.h"
+#include "socket_joint_editor.h"
 #include <godot_cpp/classes/tab_bar.hpp>
+#include <godot_cpp/classes/tab_container.hpp>
 #include <godot_cpp/classes/v_box_container.hpp>
 
 namespace ideam::godot_ext {
@@ -30,7 +35,12 @@ private:
     godot::Ref<ToolContext> tool_context_;
     CharacterBankCategory active_bank_ = BANK_SCAFFOLD;
 
-    godot::TabBar *bank_tabs_       = nullptr;
+    godot::TabContainer *studio_tabs_        = nullptr;
+    ScaffoldTreeEditor *scaffold_editor_     = nullptr;
+    SocketJointEditor *socket_editor_        = nullptr;
+    ProportionRulerEditor *ruler_editor_     = nullptr;
+    ConstraintRulesEditor *rules_editor_     = nullptr;
+    godot::TabBar *bank_tabs_                = nullptr;
     godot::LineEdit *search_edit_   = nullptr;
     godot::ItemList *preset_list_   = nullptr;
     godot::Label *preset_desc_lbl_  = nullptr;
@@ -77,6 +87,7 @@ public:
     void _on_starter_humanoid_pressed();
     void _on_starter_quadruped_pressed();
     void _on_starter_avian_pressed();
+    void _on_starter_ideal_male_8h_pressed();
     void _on_help_pressed();
     void _on_plan_changed();
 };

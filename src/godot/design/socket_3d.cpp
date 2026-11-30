@@ -2,6 +2,7 @@
 
 #include "../../core/design/structure_layout_solver.h"
 
+#include <godot_cpp/classes/cone_twist_joint3d.hpp>
 #include <godot_cpp/classes/generic6_dof_joint3d.hpp>
 #include <godot_cpp/classes/hinge_joint3d.hpp>
 #include <godot_cpp/classes/physics_body3d.hpp>
@@ -94,7 +95,7 @@ void Socket3D::_bind_methods() {
             Variant::INT,
             "physics_binding_mode",
             PROPERTY_HINT_ENUM,
-            "None:0,StaticWeld:1,PinJoint3D:2,HingeJoint3D:3,SliderJoint3D:4,Generic6DOFJoint3D:5"
+            "None:0,StaticWeld:1,PinJoint3D:2,HingeJoint3D:3,SliderJoint3D:4,Generic6DOFJoint3D:5,ConeTwistJoint3D:6"
         ),
         "set_physics_binding_mode",
         "get_physics_binding_mode"
@@ -155,7 +156,7 @@ void Socket3D::set_socket_tangent(const godot::Vector3 &p_tangent) {
 }
 
 void Socket3D::set_physics_binding_mode(int p_mode) {
-    physics_mode_ = static_cast<core::SocketPhysicsBindingMode>(std::clamp(p_mode, 0, 5));
+    physics_mode_ = static_cast<core::SocketPhysicsBindingMode>(std::clamp(p_mode, 0, 6));
 }
 
 void Socket3D::set_is_male_plug(bool p_male) {
@@ -246,6 +247,17 @@ godot::Joint3D *Socket3D::_spawn_physics_joint(Socket3D *p_other) {
                 j6->set_param_z(godot::Generic6DOFJoint3D::PARAM_ANGULAR_UPPER_LIMIT, hi_rad);
             }
             joint = j6;
+            break;
+        }
+        case core::SocketPhysicsBindingMode::PHYSICS_BIND_CONE_TWIST_JOINT_3D: {
+            auto *ct = memnew(godot::ConeTwistJoint3D);
+            ct->set_name(godot::String(get_name()) + godot::String("_ConeTwistJoint3D"));
+            if (joint_limit_upper_ > joint_limit_lower_) {
+                const float half_span_rad = godot::Math::deg_to_rad((joint_limit_upper_ - joint_limit_lower_) * 0.5f);
+                ct->set_param(godot::ConeTwistJoint3D::PARAM_SWING_SPAN, std::clamp(half_span_rad, 0.05f, static_cast<float>(godot::Math::PI)));
+                ct->set_param(godot::ConeTwistJoint3D::PARAM_TWIST_SPAN, std::clamp(half_span_rad * 0.65f, 0.05f, static_cast<float>(godot::Math::PI)));
+            }
+            joint = ct;
             break;
         }
         case core::SocketPhysicsBindingMode::PHYSICS_BIND_NONE:

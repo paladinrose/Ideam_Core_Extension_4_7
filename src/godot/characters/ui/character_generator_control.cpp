@@ -30,7 +30,12 @@ void CharacterGeneratorControl::_bind_methods() {
     ClassDB::bind_method(D_METHOD("_on_help_pressed"), &CharacterGeneratorControl::_on_help_pressed);
     ClassDB::bind_method(D_METHOD("_on_instance_changed"), &CharacterGeneratorControl::_on_instance_changed);
 
+    ClassDB::bind_method(D_METHOD("_on_mutation_preset_selected", "index"), &CharacterGeneratorControl::_on_mutation_preset_selected);
+    ClassDB::bind_method(D_METHOD("_on_mutation_phase_changed", "phase"), &CharacterGeneratorControl::_on_mutation_phase_changed);
+    ClassDB::bind_method(D_METHOD("_on_mutation_reroll_pressed"), &CharacterGeneratorControl::_on_mutation_reroll_pressed);
+
     ADD_SIGNAL(MethodInfo("lod_changed", PropertyInfo(Variant::INT, "lod_level")));
+    ADD_SIGNAL(MethodInfo("mutation_phase_changed", PropertyInfo(Variant::FLOAT, "phase")));
 }
 
 CharacterGeneratorControl::CharacterGeneratorControl() {
@@ -39,6 +44,7 @@ CharacterGeneratorControl::CharacterGeneratorControl() {
     add_theme_constant_override("separation", 6);
 
     gallery_bank_.instantiate();
+    mutation_profile_.instantiate();
 
     domain_tool::stamp_ui_selector(this, "characters.generator");
     domain_tool::attach_help_topic(this, get_domain_tool_id());
@@ -139,6 +145,48 @@ void CharacterGeneratorControl::_build_ui() {
     clear_btn->connect("pressed", Callable(this, "_on_clear_details_pressed"));
     detail_bar->add_child(clear_btn);
 
+    // Progressive Metamorphic Mutation Strip (Phase 7)
+    auto *mut_bar = memnew(HBoxContainer);
+    mut_bar->add_theme_constant_override("separation", 6);
+    add_child(mut_bar);
+
+    auto *mut_lbl = memnew(Label);
+    mut_lbl->set_text("Mutation:");
+    mut_bar->add_child(mut_lbl);
+
+    mutation_preset_opt_ = memnew(OptionButton);
+    mutation_preset_opt_->add_item("None", 0);
+    mutation_preset_opt_->add_item("Asymmetric Hypertrophy", 1);
+    mutation_preset_opt_->add_item("Radial Bloom", 2);
+    mutation_preset_opt_->add_item("Sporadic (Seeded)", 3);
+    mutation_preset_opt_->add_item("G-Stage (Ideal Male 8H)", 4);
+    domain_tool::stamp_ui_selector(mutation_preset_opt_, "characters.generator.mutation_preset");
+    mutation_preset_opt_->connect("item_selected", Callable(this, "_on_mutation_preset_selected"));
+    mut_bar->add_child(mutation_preset_opt_);
+
+    mutation_phase_slider_ = memnew(HSlider);
+    mutation_phase_slider_->set_min(0.0);
+    mutation_phase_slider_->set_max(1.0);
+    mutation_phase_slider_->set_step(0.01);
+    mutation_phase_slider_->set_value(0.0);
+    mutation_phase_slider_->set_h_size_flags(SIZE_EXPAND_FILL);
+    mutation_phase_slider_->set_custom_minimum_size(Vector2(110.0f, 0.0f));
+    domain_tool::stamp_ui_selector(mutation_phase_slider_, "characters.generator.mutation_phase");
+    mutation_phase_slider_->connect("value_changed", Callable(this, "_on_mutation_phase_changed"));
+    mut_bar->add_child(mutation_phase_slider_);
+
+    mutation_phase_lbl_ = memnew(Label);
+    mutation_phase_lbl_->set_text("0%");
+    mutation_phase_lbl_->set_custom_minimum_size(Vector2(38.0f, 0.0f));
+    mut_bar->add_child(mutation_phase_lbl_);
+
+    auto *mut_reroll_btn = memnew(Button);
+    mut_reroll_btn->set_text("Mutate");
+    mut_reroll_btn->set_tooltip_text("Generate a new sporadic metamorphic mutation from the current seed.");
+    domain_tool::stamp_ui_selector(mut_reroll_btn, "characters.generator.mutation_reroll_btn");
+    mut_reroll_btn->connect("pressed", Callable(this, "_on_mutation_reroll_pressed"));
+    mut_bar->add_child(mut_reroll_btn);
+
     bridge_telemetry_lbl_ = memnew(Label);
     bridge_telemetry_lbl_->set_autowrap_mode(TextServer::AUTOWRAP_WORD_SMART);
     bridge_telemetry_lbl_->add_theme_color_override("font_color", Color(0.75f, 0.90f, 1.0f));
@@ -173,6 +221,14 @@ void CharacterGeneratorControl::set_character_instance(const Ref<LoomisCharacter
         }
         if (!instance_->is_connected("changed", cb)) instance_->connect("changed", cb);
     }
+    has_baseline_scaffold_snapshot_ = false;
+    if (instance_.is_valid() && instance_->get_body_plan().is_valid() &&
+        instance_->get_body_plan()->get_base_scaffold().is_valid()) {
+        baseline_scaffold_snapshot_ = instance_->get_body_plan()->get_base_scaffold()->get_core_scaffold();
+        has_baseline_scaffold_snapshot_ = true;
+    }
+    if (mutation_phase_slider_) mutation_phase_slider_->set_value(0.0);
+    if (mutation_phase_lbl_) mutation_phase_lbl_->set_text("0%");
     _rebuild_parameter_sliders();
     _refresh_telemetry();
 }
@@ -326,6 +382,65 @@ void CharacterGeneratorControl::_on_help_pressed() {
 
 void CharacterGeneratorControl::_on_instance_changed() {
     _refresh_telemetry();
+}
+
+void CharacterGeneratorControl::_on_mutation_preset_selected(int p_index) {
+    if (!mutation_profile_.is_valid()) mutation_profile_.instantiate();
+    const int seed = seed_spin_ ? static_cast<int>(seed_spin_->get_value()) : 1337;
+    if (p_index == 0) {
+        mutation_profile_->clear_rules();
+    } else if (p_index == 1) {
+        mutation_profile_->load_asymmetric_hypertrophy_preset();
+    } else if (p_index == 2) {
+        mutation_profile_->load_radial_bloom_preset();
+    } else if (p_index == 3) {
+        mutation_profile_->generate_sporadic_preset(seed);
+    } else {
+        mutation_profile_->load_resident_evil_g_stage_preset();
+    }
+    if (mutation_phase_slider_) {
+        _on_mutation_phase_changed(mutation_phase_slider_->get_value());
+    }
+}
+
+void CharacterGeneratorControl::_on_mutation_phase_changed(double p_phase) {
+    const float phase = std::clamp(static_cast<float>(p_phase), 0.0f, 1.0f);
+    if (mutation_phase_lbl_) {
+        mutation_phase_lbl_->set_text(String::num_int64(static_cast<int64_t>(std::round(phase * 100.0f))) + "%");
+    }
+    if (!instance_.is_valid() || !instance_->get_body_plan().is_valid()) return;
+    auto sc = instance_->get_body_plan()->get_base_scaffold();
+    if (!sc.is_valid() || !mutation_profile_.is_valid()) return;
+
+    if (!has_baseline_scaffold_snapshot_) {
+        baseline_scaffold_snapshot_ = sc->get_core_scaffold();
+        has_baseline_scaffold_snapshot_ = true;
+    }
+
+    core::MetamorphicCore eval_core = mutation_profile_->get_core();
+    eval_core.set_mutation_phase(phase);
+    eval_core.apply_to_scaffold(sc->get_core_scaffold_mut(), baseline_scaffold_snapshot_);
+    sc->emit_changed();
+
+    if (phase > 1e-4f && eval_core.breaks_bilateral_symmetry() && !instance_->get_details_enabled()) {
+        instance_->set_details_enabled(true);
+    }
+    emit_signal("mutation_phase_changed", phase);
+}
+
+void CharacterGeneratorControl::_on_mutation_reroll_pressed() {
+    if (!mutation_profile_.is_valid()) mutation_profile_.instantiate();
+    const int seed = seed_spin_ ? static_cast<int>(seed_spin_->get_value()) : 1337;
+    mutation_profile_->generate_sporadic_preset(seed);
+    if (seed_spin_) seed_spin_->set_value(static_cast<double>((seed + 1) % 999999));
+    if (mutation_preset_opt_) mutation_preset_opt_->select(3);
+    if (mutation_phase_slider_) {
+        if (mutation_phase_slider_->get_value() < 0.05) {
+            mutation_phase_slider_->set_value(0.65);
+        } else {
+            _on_mutation_phase_changed(mutation_phase_slider_->get_value());
+        }
+    }
 }
 
 } // namespace ideam::godot_ext

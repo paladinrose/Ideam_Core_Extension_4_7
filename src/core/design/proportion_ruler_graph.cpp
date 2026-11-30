@@ -71,6 +71,27 @@ bool ProportionRulerGraph::set_node_bias(uint32_t p_id, float p_bias) noexcept {
     return true;
 }
 
+bool ProportionRulerGraph::set_node_landmark(uint32_t p_id, bool p_is_landmark) noexcept {
+    if (p_id >= nodes_.size()) return false;
+    nodes_[p_id].is_landmark = p_is_landmark;
+    return true;
+}
+
+bool ProportionRulerGraph::remove_node(uint32_t p_id) {
+    if (p_id >= nodes_.size()) return false;
+    const uint32_t rem_parent = nodes_[p_id].parent_id;
+    nodes_.erase(nodes_.begin() + static_cast<ptrdiff_t>(p_id));
+    for (uint32_t i = 0u; i < nodes_.size(); ++i) {
+        nodes_[i].id = i;
+        if (nodes_[i].parent_id == p_id) {
+            nodes_[i].parent_id = (rem_parent != 0xFFFFFFFFu && rem_parent > p_id) ? (rem_parent - 1u) : rem_parent;
+        } else if (nodes_[i].parent_id != 0xFFFFFFFFu && nodes_[i].parent_id > p_id) {
+            nodes_[i].parent_id -= 1u;
+        }
+    }
+    return true;
+}
+
 bool ProportionRulerGraph::evaluate() {
     const size_t n = nodes_.size();
     if (n == 0u) return true;

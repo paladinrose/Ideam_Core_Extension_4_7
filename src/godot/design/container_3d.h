@@ -29,6 +29,8 @@ private:
 protected:
     static void _bind_methods();
 
+    void notify_layout_changed();
+
 public:
     Container3D() = default;
     ~Container3D() override = default;
@@ -40,6 +42,11 @@ public:
     [[nodiscard]] bool get_auto_refit_children() const noexcept { return auto_refit_children_; }
 
     virtual void refit_children_3d();
+
+    /// Exports layout parameters so a parent `SymmetricalContainer3D` can mirror this container in lockstep.
+    [[nodiscard]] virtual godot::Dictionary export_layout_params() const;
+    /// Applies mirrored layout parameters along `p_mirror_axis` (0 = X, 1 = Y, 2 = Z) and refits children.
+    virtual void apply_mirrored_layout_params(const godot::Dictionary &p_params, int p_mirror_axis);
 };
 
 class BoxContainer3D : public Container3D {
@@ -63,6 +70,8 @@ public:
     [[nodiscard]] bool get_center_align() const noexcept { return center_align_; }
 
     void refit_children_3d() override;
+    [[nodiscard]] godot::Dictionary export_layout_params() const override;
+    void apply_mirrored_layout_params(const godot::Dictionary &p_params, int p_mirror_axis) override;
 };
 
 class GridContainer3D : public Container3D {
@@ -86,15 +95,19 @@ public:
     [[nodiscard]] int get_rows_y() const noexcept { return rows_y_; }
 
     void refit_children_3d() override;
+    [[nodiscard]] godot::Dictionary export_layout_params() const override;
+    void apply_mirrored_layout_params(const godot::Dictionary &p_params, int p_mirror_axis) override;
 };
 
 class RadialContainer3D : public Container3D {
     GDCLASS(RadialContainer3D, Container3D)
 
 private:
-    real_t radius_             = static_cast<real_t>(3.0);
-    real_t arc_angle_degrees_  = static_cast<real_t>(360.0);
-    real_t helix_height_step_  = static_cast<real_t>(0.0);
+    real_t radius_              = static_cast<real_t>(3.0);
+    real_t arc_angle_degrees_   = static_cast<real_t>(360.0);
+    real_t helix_height_step_   = static_cast<real_t>(0.0);
+    real_t start_angle_degrees_ = static_cast<real_t>(0.0);
+    bool mirror_arc_direction_  = false;
 
 protected:
     static void _bind_methods();
@@ -112,7 +125,15 @@ public:
     void set_helix_height_step(real_t p_step);
     [[nodiscard]] real_t get_helix_height_step() const noexcept { return helix_height_step_; }
 
+    void set_start_angle_degrees(real_t p_degrees);
+    [[nodiscard]] real_t get_start_angle_degrees() const noexcept { return start_angle_degrees_; }
+
+    void set_mirror_arc_direction(bool p_mirror);
+    [[nodiscard]] bool get_mirror_arc_direction() const noexcept { return mirror_arc_direction_; }
+
     void refit_children_3d() override;
+    [[nodiscard]] godot::Dictionary export_layout_params() const override;
+    void apply_mirrored_layout_params(const godot::Dictionary &p_params, int p_mirror_axis) override;
 };
 
 class SplineContainer3D : public Container3D {
@@ -140,6 +161,8 @@ public:
     [[nodiscard]] float get_taper_scale_end() const noexcept { return taper_scale_end_; }
 
     void refit_children_3d() override;
+    [[nodiscard]] godot::Dictionary export_layout_params() const override;
+    void apply_mirrored_layout_params(const godot::Dictionary &p_params, int p_mirror_axis) override;
 };
 
 /**

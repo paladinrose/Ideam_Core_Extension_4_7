@@ -24,6 +24,18 @@ void Container3D::_bind_methods() {
     ADD_PROPERTY(PropertyInfo(Variant::BOOL, "auto_refit_children"), "set_auto_refit_children", "get_auto_refit_children");
 
     ClassDB::bind_method(D_METHOD("refit_children_3d"), &Container3D::refit_children_3d);
+    ClassDB::bind_method(D_METHOD("export_layout_params"), &Container3D::export_layout_params);
+    ClassDB::bind_method(
+        D_METHOD("apply_mirrored_layout_params", "params", "mirror_axis"),
+        &Container3D::apply_mirrored_layout_params,
+        DEFVAL(0)
+    );
+
+    ADD_SIGNAL(MethodInfo("container_layout_changed"));
+}
+
+void Container3D::notify_layout_changed() {
+    emit_signal("container_layout_changed");
 }
 
 void Container3D::set_cell_spacing(const godot::Vector3 &p_spacing) {
@@ -43,6 +55,26 @@ void Container3D::refit_children_3d() {
         if (auto *child = godot::Object::cast_to<godot::Node3D>(get_child(i))) {
             child->set_position(cell_spacing_ * static_cast<float>(i));
         }
+    }
+    notify_layout_changed();
+}
+
+godot::Dictionary Container3D::export_layout_params() const {
+    godot::Dictionary d;
+    d["cell_spacing"] = cell_spacing_;
+    return d;
+}
+
+void Container3D::apply_mirrored_layout_params(const godot::Dictionary &p_params, int p_mirror_axis) {
+    if (p_params.has("cell_spacing")) {
+        godot::Vector3 sp = p_params["cell_spacing"];
+        if (p_mirror_axis == 0)      sp.x = -sp.x;
+        else if (p_mirror_axis == 1) sp.y = -sp.y;
+        else if (p_mirror_axis == 2) sp.z = -sp.z;
+        cell_spacing_ = sp;
+    }
+    if (auto_refit_children_) {
+        refit_children_3d();
     }
 }
 
@@ -81,7 +113,10 @@ void BoxContainer3D::set_center_align(bool p_center) {
 
 void BoxContainer3D::refit_children_3d() {
     const int n = get_child_count();
-    if (n <= 0) return;
+    if (n <= 0) {
+        notify_layout_changed();
+        return;
+    }
 
     const godot::Vector3 spacing = get_cell_spacing();
     const float gap = (primary_axis_ == 0) ? spacing.x : ((primary_axis_ == 1) ? spacing.y : spacing.z);
@@ -105,6 +140,24 @@ void BoxContainer3D::refit_children_3d() {
         child->set_position(pos);
         cursor += half_span + gap;
     }
+    notify_layout_changed();
+}
+
+godot::Dictionary BoxContainer3D::export_layout_params() const {
+    godot::Dictionary d = Container3D::export_layout_params();
+    d["primary_axis"] = primary_axis_;
+    d["center_align"] = center_align_;
+    return d;
+}
+
+void BoxContainer3D::apply_mirrored_layout_params(const godot::Dictionary &p_params, int p_mirror_axis) {
+    if (p_params.has("primary_axis")) {
+        primary_axis_ = std::clamp<int>(int(p_params["primary_axis"]), 0, 2);
+    }
+    if (p_params.has("center_align")) {
+        center_align_ = bool(p_params["center_align"]);
+    }
+    Container3D::apply_mirrored_layout_params(p_params, p_mirror_axis);
 }
 
 // ============================================================================
@@ -138,7 +191,10 @@ void GridContainer3D::set_rows_y(int p_rows) {
 
 void GridContainer3D::refit_children_3d() {
     const int n = get_child_count();
-    if (n <= 0) return;
+    if (n <= 0) {
+        notify_layout_changed();
+        return;
+    }
 
     const int cols = std::max(1, columns_x_);
     const int rows = std::max(1, rows_y_);
@@ -159,6 +215,24 @@ void GridContainer3D::refit_children_3d() {
         ));
         ++placed;
     }
+    notify_layout_changed();
+}
+
+godot::Dictionary GridContainer3D::export_layout_params() const {
+    godot::Dictionary d = Container3D::export_layout_params();
+    d["columns_x"] = columns_x_;
+    d["rows_y"]    = rows_y_;
+    return d;
+}
+
+void GridContainer3D::apply_mirrored_layout_params(const godot::Dictionary &p_params, int p_mirror_axis) {
+    if (p_params.has("columns_x")) {
+        columns_x_ = std::max(1, int(p_params["columns_x"]));
+    }
+    if (p_params.has("rows_y")) {
+        rows_y_ = std::max(1, int(p_params["rows_y"]));
+    }
+    Container3D::apply_mirrored_layout_params(p_params, p_mirror_axis);
 }
 
 // ============================================================================
@@ -182,6 +256,18 @@ void RadialContainer3D::_bind_methods() {
     ClassDB::bind_method(D_METHOD("set_helix_height_step", "step"), &RadialContainer3D::set_helix_height_step);
     ClassDB::bind_method(D_METHOD("get_helix_height_step"), &RadialContainer3D::get_helix_height_step);
     ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "helix_height_step"), "set_helix_height_step", "get_helix_height_step");
+
+    ClassDB::bind_method(D_METHOD("set_start_angle_degrees", "degrees"), &RadialContainer3D::set_start_angle_degrees);
+    ClassDB::bind_method(D_METHOD("get_start_angle_degrees"), &RadialContainer3D::get_start_angle_degrees);
+    ADD_PROPERTY(
+        PropertyInfo(Variant::FLOAT, "start_angle_degrees", PROPERTY_HINT_RANGE, "-360.0,360.0,1.0"),
+        "set_start_angle_degrees",
+        "get_start_angle_degrees"
+    );
+
+    ClassDB::bind_method(D_METHOD("set_mirror_arc_direction", "mirror"), &RadialContainer3D::set_mirror_arc_direction);
+    ClassDB::bind_method(D_METHOD("get_mirror_arc_direction"), &RadialContainer3D::get_mirror_arc_direction);
+    ADD_PROPERTY(PropertyInfo(Variant::BOOL, "mirror_arc_direction"), "set_mirror_arc_direction", "get_mirror_arc_direction");
 }
 
 void RadialContainer3D::set_radius(real_t p_radius) {
@@ -205,15 +291,36 @@ void RadialContainer3D::set_helix_height_step(real_t p_step) {
     }
 }
 
+void RadialContainer3D::set_start_angle_degrees(real_t p_degrees) {
+    start_angle_degrees_ = p_degrees;
+    if (get_auto_refit_children()) {
+        refit_children_3d();
+    }
+}
+
+void RadialContainer3D::set_mirror_arc_direction(bool p_mirror) {
+    mirror_arc_direction_ = p_mirror;
+    if (get_auto_refit_children()) {
+        refit_children_3d();
+    }
+}
+
 void RadialContainer3D::refit_children_3d() {
     const int n = get_child_count();
     if (n <= 0) {
+        notify_layout_changed();
         return;
     }
-    const float arc_rad = static_cast<float>(arc_angle_degrees_) * (godot::Math::TAU / 360.0f);
+    const float start_rad = static_cast<float>(start_angle_degrees_) * (godot::Math::TAU / 360.0f);
+    const float arc_rad   = static_cast<float>(arc_angle_degrees_) * (godot::Math::TAU / 360.0f);
+    const float dir       = mirror_arc_direction_ ? -1.0f : 1.0f;
+    const float denom     = (arc_angle_degrees_ < static_cast<real_t>(359.99) && n > 1)
+                                ? static_cast<float>(n - 1)
+                                : static_cast<float>(n);
+
     for (int i = 0; i < n; ++i) {
         if (auto *child = godot::Object::cast_to<godot::Node3D>(get_child(i))) {
-            const float angle = (arc_rad * static_cast<float>(i)) / static_cast<float>(n);
+            const float angle = start_rad + dir * (arc_rad * static_cast<float>(i)) / denom;
             child->set_position(godot::Vector3(
                 std::cos(angle) * static_cast<float>(radius_),
                 static_cast<float>(helix_height_step_) * static_cast<float>(i),
@@ -221,6 +328,57 @@ void RadialContainer3D::refit_children_3d() {
             ));
         }
     }
+    notify_layout_changed();
+}
+
+godot::Dictionary RadialContainer3D::export_layout_params() const {
+    godot::Dictionary d = Container3D::export_layout_params();
+    d["radius"]               = radius_;
+    d["arc_angle_degrees"]    = arc_angle_degrees_;
+    d["helix_height_step"]    = helix_height_step_;
+    d["start_angle_degrees"]  = start_angle_degrees_;
+    d["mirror_arc_direction"] = mirror_arc_direction_;
+    return d;
+}
+
+void RadialContainer3D::apply_mirrored_layout_params(const godot::Dictionary &p_params, int p_mirror_axis) {
+    if (p_params.has("radius")) {
+        radius_ = static_cast<real_t>(double(p_params["radius"]));
+    }
+    if (p_params.has("arc_angle_degrees")) {
+        arc_angle_degrees_ = std::clamp<real_t>(
+            static_cast<real_t>(double(p_params["arc_angle_degrees"])),
+            static_cast<real_t>(1.0),
+            static_cast<real_t>(360.0)
+        );
+    }
+    if (p_params.has("helix_height_step")) {
+        const real_t h = static_cast<real_t>(double(p_params["helix_height_step"]));
+        helix_height_step_ = (p_mirror_axis == 1) ? -h : h;
+    }
+
+    const real_t src_start = p_params.has("start_angle_degrees")
+                                 ? static_cast<real_t>(double(p_params["start_angle_degrees"]))
+                                 : start_angle_degrees_;
+    const bool src_mirror  = p_params.has("mirror_arc_direction")
+                                 ? bool(p_params["mirror_arc_direction"])
+                                 : mirror_arc_direction_;
+
+    if (p_mirror_axis == 0) {
+        // Mirror across YZ plane (negate X, preserve Z): angle -> 180 - angle, reverse sweep direction.
+        start_angle_degrees_  = static_cast<real_t>(180.0) - src_start;
+        mirror_arc_direction_ = !src_mirror;
+    } else if (p_mirror_axis == 2) {
+        // Mirror across XY plane (preserve X, negate Z): angle -> -angle, reverse sweep direction.
+        start_angle_degrees_  = -src_start;
+        mirror_arc_direction_ = !src_mirror;
+    } else {
+        // Mirror across XZ plane (negate Y): XZ angular layout unchanged; helix height flipped above.
+        start_angle_degrees_  = src_start;
+        mirror_arc_direction_ = src_mirror;
+    }
+
+    Container3D::apply_mirrored_layout_params(p_params, p_mirror_axis);
 }
 
 // ============================================================================
@@ -266,6 +424,7 @@ void SplineContainer3D::set_taper_scale_end(float p_end) {
 void SplineContainer3D::refit_children_3d() {
     const int n = get_child_count();
     if (n <= 0 || curve_points_3d_.is_empty()) {
+        notify_layout_changed();
         return;
     }
     const int pts_cnt = static_cast<int>(curve_points_3d_.size());
@@ -283,6 +442,36 @@ void SplineContainer3D::refit_children_3d() {
         child->set_position(pos);
         child->set_scale(godot::Vector3(taper, taper, taper));
     }
+    notify_layout_changed();
+}
+
+godot::Dictionary SplineContainer3D::export_layout_params() const {
+    godot::Dictionary d = Container3D::export_layout_params();
+    d["curve_points_3d"]   = curve_points_3d_;
+    d["taper_scale_start"] = taper_scale_start_;
+    d["taper_scale_end"]   = taper_scale_end_;
+    return d;
+}
+
+void SplineContainer3D::apply_mirrored_layout_params(const godot::Dictionary &p_params, int p_mirror_axis) {
+    if (p_params.has("curve_points_3d")) {
+        godot::PackedVector3Array pts = p_params["curve_points_3d"];
+        for (int64_t i = 0; i < pts.size(); ++i) {
+            godot::Vector3 p = pts[i];
+            if (p_mirror_axis == 0)      p.x = -p.x;
+            else if (p_mirror_axis == 1) p.y = -p.y;
+            else if (p_mirror_axis == 2) p.z = -p.z;
+            pts.set(i, p);
+        }
+        curve_points_3d_ = pts;
+    }
+    if (p_params.has("taper_scale_start")) {
+        taper_scale_start_ = std::max(0.01f, float(p_params["taper_scale_start"]));
+    }
+    if (p_params.has("taper_scale_end")) {
+        taper_scale_end_ = std::max(0.01f, float(p_params["taper_scale_end"]));
+    }
+    Container3D::apply_mirrored_layout_params(p_params, p_mirror_axis);
 }
 
 // ============================================================================
@@ -415,6 +604,7 @@ void ProportionContainer3D::clear_child_ruler_binding(const godot::String &p_chi
 
 void ProportionContainer3D::refit_children_3d() {
     if (ruler_graph_.is_null()) {
+        notify_layout_changed();
         return;
     }
 
@@ -475,6 +665,7 @@ void ProportionContainer3D::refit_children_3d() {
         child->set_position(pos);
         child->set_scale(scl);
     }
+    notify_layout_changed();
 }
 
 // ============================================================================

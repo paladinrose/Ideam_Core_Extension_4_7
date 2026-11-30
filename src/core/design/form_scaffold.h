@@ -17,7 +17,9 @@
 
 #include "design_common.h"
 #include "proportion_ruler_graph.h"
+#include "symmetry_pair_map.h"
 #include "../splines/spline_3d.h"
+#include "../splines/spline_cage_3d.h"
 #include "../surfaces/surface_common.h"
 
 #include <glm/glm.hpp>
@@ -37,7 +39,8 @@ enum class ScaffoldPrimitiveType : uint8_t {
     PRIMITIVE_TAPERED_CAPSULE = 3, ///< Loomis Anti-Sausage Limb with asymmetric muscle rhythm
     PRIMITIVE_WEDGE_BOX       = 4, ///< Loomis Pelvis / Palm / Foot Wedge
     PRIMITIVE_DISC            = 5, ///< Joint Disc / Scapula / Wheel
-    PRIMITIVE_GESTURE_SPINE   = 6  ///< Loomis Line-of-Action Spline3D + tapered tube
+    PRIMITIVE_GESTURE_SPINE   = 6, ///< Loomis Line-of-Action Spline3D + tapered tube
+    PRIMITIVE_SPLINE_CAGE     = 7  ///< Multi-spline meridian/latitude sculptural cage volume
 };
 
 /**
@@ -100,6 +103,16 @@ struct ScaffoldNodeEntry {
     // Optional Gesture Spine (used when `type == PRIMITIVE_GESTURE_SPINE`)
     Spline3D<float> gesture_spline;
 
+    // Optional Sculptural Spline Cage (used when `type == PRIMITIVE_SPLINE_CAGE`)
+    SplineCageVolume3D<float> spline_cage;
+
+    // Biological Symmetry & Design Container Role Metadata (Phase 6)
+    uint32_t symmetry_pair_id            = 0xFFFFFFFFu; ///< Mirrored partner node_id (`0xFFFFFFFFu` = midline/unpaired)
+    ScaffoldContainerRole container_role = ScaffoldContainerRole::CONTAINER_ROLE_NONE;
+    float radial_radius                  = 0.0f;  ///< Optional `RadialContainer3D` radius (e.g. hand finger fan)
+    float radial_arc_deg                 = 110.0f;
+    float radial_start_deg               = 0.0f;
+
     // Evaluated outputs (populated by `FormScaffoldCore::evaluate()`)
     glm::vec3 evaluated_half_extents = glm::vec3(0.15f, 0.20f, 0.15f);
     glm::mat4 local_transform        = glm::mat4(1.0f);
@@ -144,6 +157,8 @@ private:
     bool use_line_of_action_ = false;
     float contrapposto_amount_ = 0.0f; ///< [-1..1] drives opposing shoulder/pelvis tilt & twist
     float total_mass_kg_ = 70.0f;
+    bool bilateral_symmetry_enabled_ = true;
+    SymmetryAxis symmetry_axis_      = SymmetryAxis::SYM_AXIS_X;
 
     std::vector<ScaffoldNodeEntry> nodes_;
 
@@ -180,10 +195,37 @@ public:
     [[nodiscard]] float get_total_mass_kg() const noexcept { return total_mass_kg_; }
 
     uint32_t add_node(const ScaffoldNodeEntry &p_entry);
+    bool remove_node(uint32_t p_id);
+    bool reparent_node(uint32_t p_id, uint32_t p_new_parent_id);
+    uint32_t duplicate_node_mirrored_x(uint32_t p_id);
     [[nodiscard]] const ScaffoldNodeEntry *get_node(uint32_t p_id) const noexcept;
     [[nodiscard]] ScaffoldNodeEntry *get_node_mut(uint32_t p_id) noexcept;
     [[nodiscard]] uint32_t find_node_id(std::string_view p_name) const noexcept;
     [[nodiscard]] const std::vector<ScaffoldNodeEntry> &nodes() const noexcept { return nodes_; }
+
+    // --- Biological Symmetry Lockstep & Pair Management (Phase 6) ---
+    void set_bilateral_symmetry_enabled(bool p_enabled) noexcept { bilateral_symmetry_enabled_ = p_enabled; }
+    [[nodiscard]] bool is_bilateral_symmetry_enabled() const noexcept { return bilateral_symmetry_enabled_; }
+
+    void set_symmetry_axis(SymmetryAxis p_axis) noexcept { symmetry_axis_ = p_axis; }
+    [[nodiscard]] SymmetryAxis get_symmetry_axis() const noexcept { return symmetry_axis_; }
+
+    void auto_detect_symmetry_pairs();
+    void bind_symmetry_pair(uint32_t p_node_a, uint32_t p_node_b);
+    void unbind_symmetry_pair(uint32_t p_node_id);
+    [[nodiscard]] uint32_t get_symmetry_partner_id(uint32_t p_node_id) const noexcept;
+    void set_node_local_offset_symmetrical(uint32_t p_node_id, const glm::vec3 &p_offset, bool p_mirror_partner = true);
+    bool mirror_spline_cage_to_partner(uint32_t p_source_id);
+
+    /**
+     * Promotes any existing analytic scaffold primitive into a live editable `PRIMITIVE_SPLINE_CAGE`
+     * by sampling its current local surface along meridians and latitude ribs.
+     */
+    bool convert_node_to_spline_cage(
+        uint32_t p_node_id,
+        uint32_t p_meridians = 4u,
+        uint32_t p_latitudes = 1u
+    );
 
     /**
      * Evaluates `ProportionRulerGraph`, applies Contrapposto & Line of Action Bishop frames,

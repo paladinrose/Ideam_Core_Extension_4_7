@@ -53,6 +53,9 @@ void ProportionRulerGraphResource::_bind_methods() {
 
     ClassDB::bind_method(D_METHOD("add_ruler_node", "name", "parent_id", "ratio", "bias", "is_landmark"), &ProportionRulerGraphResource::add_ruler_node, DEFVAL(0.0), DEFVAL(false));
     ClassDB::bind_method(D_METHOD("set_node_ratio", "node_id", "ratio"), &ProportionRulerGraphResource::set_node_ratio);
+    ClassDB::bind_method(D_METHOD("set_node_bias", "node_id", "bias"), &ProportionRulerGraphResource::set_node_bias);
+    ClassDB::bind_method(D_METHOD("set_node_landmark", "node_id", "is_landmark"), &ProportionRulerGraphResource::set_node_landmark);
+    ClassDB::bind_method(D_METHOD("remove_ruler_node", "node_id"), &ProportionRulerGraphResource::remove_ruler_node);
     ClassDB::bind_method(D_METHOD("evaluate"), &ProportionRulerGraphResource::evaluate);
     ClassDB::bind_method(D_METHOD("get_value_by_name", "name", "fallback"), &ProportionRulerGraphResource::get_value_by_name, DEFVAL(0.0));
     ClassDB::bind_method(D_METHOD("get_landmarks"), &ProportionRulerGraphResource::get_landmarks);
@@ -136,6 +139,33 @@ int ProportionRulerGraphResource::add_ruler_node(
 bool ProportionRulerGraphResource::set_node_ratio(int p_node_id, real_t p_ratio) {
     if (p_node_id < 0) return false;
     const bool ok = core_graph_.set_node_ratio(static_cast<uint32_t>(p_node_id), static_cast<float>(p_ratio));
+    if (ok) {
+        core_graph_.evaluate();
+        emit_changed();
+    }
+    return ok;
+}
+
+bool ProportionRulerGraphResource::set_node_bias(int p_node_id, real_t p_bias) {
+    if (p_node_id < 0) return false;
+    const bool ok = core_graph_.set_node_bias(static_cast<uint32_t>(p_node_id), static_cast<float>(p_bias));
+    if (ok) {
+        core_graph_.evaluate();
+        emit_changed();
+    }
+    return ok;
+}
+
+bool ProportionRulerGraphResource::set_node_landmark(int p_node_id, bool p_is_landmark) {
+    if (p_node_id < 0) return false;
+    const bool ok = core_graph_.set_node_landmark(static_cast<uint32_t>(p_node_id), p_is_landmark);
+    if (ok) emit_changed();
+    return ok;
+}
+
+bool ProportionRulerGraphResource::remove_ruler_node(int p_node_id) {
+    if (p_node_id < 0) return false;
+    const bool ok = core_graph_.remove_node(static_cast<uint32_t>(p_node_id));
     if (ok) {
         core_graph_.evaluate();
         emit_changed();

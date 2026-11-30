@@ -60,6 +60,166 @@ uint32_t FormScaffoldCore::add_node(const ScaffoldNodeEntry &p_entry) {
     return static_cast<uint32_t>(nodes_.size() - 1u);
 }
 
+bool FormScaffoldCore::remove_node(uint32_t p_id) {
+    if (p_id >= nodes_.size()) return false;
+    const uint32_t removed_parent = nodes_[p_id].parent_id;
+    nodes_.erase(nodes_.begin() + static_cast<ptrdiff_t>(p_id));
+    for (uint32_t i = 0u; i < nodes_.size(); ++i) {
+        nodes_[i].node_id = i;
+        nodes_[i].socket.socket_id = i;
+        nodes_[i].socket.owner_node_id = i;
+        if (nodes_[i].parent_id == p_id) {
+            nodes_[i].parent_id = (removed_parent != 0xFFFFFFFFu && removed_parent > p_id) ? (removed_parent - 1u) : removed_parent;
+        } else if (nodes_[i].parent_id != 0xFFFFFFFFu && nodes_[i].parent_id > p_id) {
+            nodes_[i].parent_id -= 1u;
+        }
+        if (nodes_[i].symmetry_pair_id == p_id) {
+            nodes_[i].symmetry_pair_id = 0xFFFFFFFFu;
+        } else if (nodes_[i].symmetry_pair_id != 0xFFFFFFFFu && nodes_[i].symmetry_pair_id > p_id) {
+            nodes_[i].symmetry_pair_id -= 1u;
+        }
+    }
+    return true;
+}
+
+bool FormScaffoldCore::reparent_node(uint32_t p_id, uint32_t p_new_parent_id) {
+    if (p_id >= nodes_.size()) return false;
+    if (p_new_parent_id == p_id) return false;
+    if (p_new_parent_id != 0xFFFFFFFFu && p_new_parent_id >= nodes_.size()) return false;
+    // Cycle check
+    uint32_t cur = p_new_parent_id;
+    while (cur != 0xFFFFFFFFu && cur < nodes_.size()) {
+        if (cur == p_id) return false;
+        cur = nodes_[cur].parent_id;
+    }
+    nodes_[p_id].parent_id = p_new_parent_id;
+    return true;
+}
+
+uint32_t FormScaffoldCore::duplicate_node_mirrored_x(uint32_t p_id) {
+    if (p_id >= nodes_.size()) return 0xFFFFFFFFu;
+    ScaffoldNodeEntry copy = nodes_[p_id];
+    copy.local_offset.x       = -copy.local_offset.x;
+    copy.local_rotation_deg.y = -copy.local_rotation_deg.y;
+    copy.local_rotation_deg.z = -copy.local_rotation_deg.z;
+    if (copy.name.size() >= 2u && copy.name.substr(copy.name.size() - 2u) == "_L") {
+        copy.name.replace(copy.name.size() - 2u, 2u, "_R");
+    } else if (copy.name.size() >= 2u && copy.name.substr(copy.name.size() - 2u) == "_R") {
+        copy.name.replace(copy.name.size() - 2u, 2u, "_L");
+    } else {
+        copy.name += "_Mirror";
+    }
+    if (copy.type == ScaffoldPrimitiveType::PRIMITIVE_SPLINE_CAGE && copy.spline_cage.is_valid()) {
+        for (auto &m : copy.spline_cage.meridians_mut()) {
+            for (size_t pi = 0u; pi < m.get_point_count(); ++pi) {
+                glm::vec3 pt = m.get_point_position(pi);
+                pt.x = -pt.x;
+                m.set_point_position(pi, pt);
+            }
+        }
+        for (auto &l : copy.spline_cage.latitudes_mut()) {
+            for (size_t pi = 0u; pi < l.get_point_count(); ++pi) {
+                glm::vec3 pt = l.get_point_position(pi);
+                pt.x = -pt.x;
+                l.set_point_position(pi, pt);
+            }
+        }
+        copy.spline_cage.rebuild_junction_pins();
+    }
+    copy.symmetry_pair_id = 0xFFFFFFFFu;
+    const uint32_t new_id = add_node(copy);
+    bind_symmetry_pair(p_id, new_id);
+    return new_id;
+}
+
+void FormScaffoldCore::auto_detect_symmetry_pairs() {
+    for (auto &n : nodes_) {
+        n.symmetry_pair_id = 0xFFFFFFFFu;
+    }
+    for (uint32_t i = 0u; i < nodes_.size(); ++i) {
+        if (nodes_[i].symmetry_pair_id != 0xFFFFFFFFu) continue;
+        const std::string partner_name = infer_mirror_partner_name(nodes_[i].name);
+        if (partner_name.empty()) continue;
+        const uint32_t pid = find_node_id(partner_name);
+        if (pid != 0xFFFFFFFFu && pid != i) {
+            nodes_[i].symmetry_pair_id   = pid;
+            nodes_[pid].symmetry_pair_id = i;
+        }
+    }
+}
+
+void FormScaffoldCore::bind_symmetry_pair(uint32_t p_node_a, uint32_t p_node_b) {
+    if (p_node_a >= nodes_.size() || p_node_b >= nodes_.size() || p_node_a == p_node_b) return;
+    unbind_symmetry_pair(p_node_a);
+    unbind_symmetry_pair(p_node_b);
+    nodes_[p_node_a].symmetry_pair_id = p_node_b;
+    nodes_[p_node_b].symmetry_pair_id = p_node_a;
+}
+
+void FormScaffoldCore::unbind_symmetry_pair(uint32_t p_node_id) {
+    if (p_node_id >= nodes_.size()) return;
+    const uint32_t other = nodes_[p_node_id].symmetry_pair_id;
+    nodes_[p_node_id].symmetry_pair_id = 0xFFFFFFFFu;
+    if (other < nodes_.size() && nodes_[other].symmetry_pair_id == p_node_id) {
+        nodes_[other].symmetry_pair_id = 0xFFFFFFFFu;
+    }
+}
+
+uint32_t FormScaffoldCore::get_symmetry_partner_id(uint32_t p_node_id) const noexcept {
+    if (p_node_id < nodes_.size()) {
+        const uint32_t pid = nodes_[p_node_id].symmetry_pair_id;
+        if (pid < nodes_.size() && pid != p_node_id) return pid;
+    }
+    return 0xFFFFFFFFu;
+}
+
+void FormScaffoldCore::set_node_local_offset_symmetrical(
+    uint32_t p_node_id,
+    const glm::vec3 &p_offset,
+    bool p_mirror_partner
+) {
+    if (p_node_id >= nodes_.size()) return;
+    if (p_mirror_partner && bilateral_symmetry_enabled_) {
+        const uint32_t pid = get_symmetry_partner_id(p_node_id);
+        if (pid != 0xFFFFFFFFu) {
+            nodes_[p_node_id].local_offset = p_offset;
+            nodes_[pid].local_offset       = mirror_vec3(p_offset, symmetry_axis_);
+        } else {
+            // Midline node: keep pinned to the symmetry plane when bilateral lockstep is engaged.
+            nodes_[p_node_id].local_offset = clamp_to_symmetry_plane(p_offset, symmetry_axis_);
+        }
+    } else {
+        nodes_[p_node_id].local_offset = p_offset;
+    }
+}
+
+bool FormScaffoldCore::mirror_spline_cage_to_partner(uint32_t p_source_id) {
+    const uint32_t pid = get_symmetry_partner_id(p_source_id);
+    if (pid == 0xFFFFFFFFu) return false;
+    const auto &src = nodes_[p_source_id];
+    auto &dst       = nodes_[pid];
+    if (src.type != ScaffoldPrimitiveType::PRIMITIVE_SPLINE_CAGE || !src.spline_cage.is_valid()) {
+        return false;
+    }
+    SplineCageVolume3D<float> mirrored = src.spline_cage;
+    auto mirror_spline = [axis = symmetry_axis_](Spline3D<float> &sp) {
+        const auto pts = sp.get_points();
+        for (size_t pi = 0u; pi < pts.size(); ++pi) {
+            SplinePoint<3, float> pt = pts[pi];
+            pt.point       = mirror_vec3(pt.point, axis);
+            pt.back_handle = mirror_vec3(pt.back_handle, axis);
+            pt.fore_handle = mirror_vec3(pt.fore_handle, axis);
+            sp.set_point(pi, pt);
+        }
+    };
+    for (auto &m : mirrored.meridians_mut()) mirror_spline(m);
+    for (auto &l : mirrored.latitudes_mut()) mirror_spline(l);
+    mirrored.rebuild_junction_pins();
+    dst.spline_cage = std::move(mirrored);
+    dst.type        = ScaffoldPrimitiveType::PRIMITIVE_SPLINE_CAGE;
+    return true;
+}
+
 const ScaffoldNodeEntry *FormScaffoldCore::get_node(uint32_t p_id) const noexcept {
     if (p_id < nodes_.size()) return &nodes_[p_id];
     return nullptr;
@@ -68,6 +228,35 @@ const ScaffoldNodeEntry *FormScaffoldCore::get_node(uint32_t p_id) const noexcep
 ScaffoldNodeEntry *FormScaffoldCore::get_node_mut(uint32_t p_id) noexcept {
     if (p_id < nodes_.size()) return &nodes_[p_id];
     return nullptr;
+}
+
+bool FormScaffoldCore::convert_node_to_spline_cage(
+    uint32_t p_node_id,
+    uint32_t p_meridians,
+    uint32_t p_latitudes
+) {
+    ScaffoldNodeEntry *node = get_node_mut(p_node_id);
+    if (!node) return false;
+    if (node->type == ScaffoldPrimitiveType::PRIMITIVE_SPLINE_CAGE && node->spline_cage.is_valid()) {
+        return true;
+    }
+
+    evaluate();
+    const ScaffoldNodeEntry snapshot = *node;
+    SplineCageVolume3D<float> fitted_cage;
+    fitted_cage.set_bilateral_symmetry(true);
+    fitted_cage.setup_from_surface_sampler(
+        [&](float p_u, float p_v) -> glm::vec3 {
+            return _eval_local_primitive_surface(snapshot, p_u, p_v);
+        },
+        p_meridians,
+        p_latitudes,
+        5u
+    );
+
+    node->spline_cage = std::move(fitted_cage);
+    node->type        = ScaffoldPrimitiveType::PRIMITIVE_SPLINE_CAGE;
+    return true;
 }
 
 uint32_t FormScaffoldCore::find_node_id(std::string_view p_name) const noexcept {
@@ -279,6 +468,13 @@ glm::vec3 FormScaffoldCore::_eval_local_primitive_surface(
                 return center + frame.normal * (ct * ext.x * taper) + frame.binormal * (st * ext.z * taper);
             }
             return glm::vec3(ct * ext.x, (v * 2.0f - 1.0f) * ext.y, st * ext.z);
+        }
+
+        case ScaffoldPrimitiveType::PRIMITIVE_SPLINE_CAGE: {
+            if (p_node.spline_cage.is_valid()) {
+                return p_node.spline_cage.sample_position(u, v);
+            }
+            return glm::vec3(cp * ct * ext.x, sp * ext.y, cp * st * ext.z);
         }
     }
     return glm::vec3(0.0f);
@@ -629,6 +825,8 @@ FormScaffoldCore FormScaffoldCore::create_loomis_biped_scaffold(
         sc.add_node(foot);
     }
 
+    sc.set_bilateral_symmetry_enabled(true);
+    sc.auto_detect_symmetry_pairs();
     sc.evaluate();
     return sc;
 }
@@ -754,6 +952,8 @@ FormScaffoldCore FormScaffoldCore::create_loomis_quadruped_scaffold(float p_shou
         sc.add_node(hleg);
     }
 
+    sc.set_bilateral_symmetry_enabled(true);
+    sc.auto_detect_symmetry_pairs();
     sc.evaluate();
     return sc;
 }
@@ -856,6 +1056,8 @@ FormScaffoldCore FormScaffoldCore::create_loomis_avian_scaffold(float p_keel_len
         sc.add_node(leg);
     }
 
+    sc.set_bilateral_symmetry_enabled(true);
+    sc.auto_detect_symmetry_pairs();
     sc.evaluate();
     return sc;
 }
@@ -916,6 +1118,7 @@ FormScaffoldCore FormScaffoldCore::create_loomis_serpentine_scaffold(float p_sku
         prev_id = sc.add_node(seg);
     }
 
+    sc.set_bilateral_symmetry_enabled(false);
     sc.evaluate();
     return sc;
 }

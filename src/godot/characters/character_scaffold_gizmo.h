@@ -10,11 +10,15 @@
  *   - Ruler Base-Unit Handle (`HANDLE_RULER_BASE_UNIT`): drags canonical stature/head height
  *     clamped to `BodyPlanResource::find_parameter_bound()`, applying `BodyPlanCouplingRule`s live.
  *   - Scaffold Volume Handles (`HANDLE_SCAFFOLD_NODE_BASE + node_id`): drags volumetric scaffold
- *     offsets clamped to BodyPlan limits, tinting handles with `GIZMO_STATE_LIMIT_REACHED` when
- *     hitting min/max bounds, and committing via `IdeamUndoRedo`.
+ *     offsets clamped to BodyPlan limits, mirroring bilateral partner handles in lockstep unless
+ *     the Character Modeler's `Details` toggle is enabled, tinting handles with
+ *     `GIZMO_STATE_LIMIT_REACHED` when hitting min/max bounds, and committing atomically via
+ *     `IdeamUndoRedo`.
  */
 
 #include "../gizmos/ideam_gizmo.h"
+#include "../splines/spline_3d/spline_handle_kit.h"
+#include <godot_cpp/variant/dictionary.hpp>
 
 #include <godot_cpp/templates/hash_map.hpp>
 #include <godot_cpp/variant/string.hpp>
@@ -28,6 +32,7 @@ class CharacterScaffoldGizmo : public IdeamGizmo {
 public:
     static constexpr int32_t HANDLE_RULER_BASE_UNIT    = 0;
     static constexpr int32_t HANDLE_SCAFFOLD_NODE_BASE = 100;
+    static constexpr int32_t HANDLE_CAGE_BASE          = 100000;
 
 private:
     struct DragState {
@@ -35,11 +40,21 @@ private:
         godot::String param_name;
         real_t initial_param_value = static_cast<real_t>(0.0);
         godot::Vector3 initial_offset;
-        bool limit_reached = false;
-        bool active        = false;
+        int32_t partner_node_id = -1;
+        godot::Vector3 initial_partner_offset;
+        int32_t cage_node_id  = -1;
+        int32_t cage_slot_idx = -1;
+        godot::Dictionary initial_cage_snapshot;
+        godot::Dictionary initial_partner_cage_snapshot;
+        SplineHandleDragState spline_state;
+        bool is_cage_drag    = false;
+        bool symmetry_active = false;
+        bool limit_reached   = false;
+        bool active          = false;
     };
 
     mutable godot::HashMap<uint64_t, DragState> active_drags_;
+    mutable godot::HashMap<uint64_t, int32_t> selected_cage_nodes_;
 
 protected:
     static void _bind_methods() {}
@@ -88,6 +103,15 @@ public:
         int32_t p_handle_id,
         bool p_cancel
     ) override;
+
+    bool on_handle_clicked(
+        godot::Node3D *p_target,
+        int32_t p_handle_id,
+        godot::BitField<godot::KeyModifierMask> p_modifiers
+    ) override;
+
+    void set_selected_cage_node_id(godot::Node3D *p_target, int32_t p_node_id);
+    [[nodiscard]] int32_t get_selected_cage_node_id(godot::Node3D *p_target) const;
 };
 
 } // namespace ideam::godot_ext

@@ -103,8 +103,51 @@ void FormScaffoldResource::_bind_methods() {
     ClassDB::bind_method(D_METHOD("get_node_local_offset", "node_id"), &FormScaffoldResource::get_node_local_offset);
     ClassDB::bind_method(D_METHOD("set_node_local_offset", "node_id", "offset"), &FormScaffoldResource::set_node_local_offset);
     ClassDB::bind_method(D_METHOD("commit_set_node_local_offset", "node_id", "offset"), &FormScaffoldResource::commit_set_node_local_offset);
+    ClassDB::bind_method(D_METHOD("set_bilateral_symmetry_enabled", "enabled"), &FormScaffoldResource::set_bilateral_symmetry_enabled);
+    ClassDB::bind_method(D_METHOD("is_bilateral_symmetry_enabled"), &FormScaffoldResource::is_bilateral_symmetry_enabled);
+    ADD_PROPERTY(PropertyInfo(Variant::BOOL, "bilateral_symmetry_enabled"), "set_bilateral_symmetry_enabled", "is_bilateral_symmetry_enabled");
+    ClassDB::bind_method(D_METHOD("get_node_symmetry_partner_id", "node_id"), &FormScaffoldResource::get_node_symmetry_partner_id);
+    ClassDB::bind_method(D_METHOD("bind_symmetry_pair", "node_a", "node_b"), &FormScaffoldResource::bind_symmetry_pair);
+    ClassDB::bind_method(D_METHOD("auto_detect_symmetry_pairs"), &FormScaffoldResource::auto_detect_symmetry_pairs);
+    ClassDB::bind_method(D_METHOD("set_node_container_role", "node_id", "role"), &FormScaffoldResource::set_node_container_role);
+    ClassDB::bind_method(
+        D_METHOD("set_node_local_offset_symmetrical", "node_id", "offset", "mirror_partner"),
+        &FormScaffoldResource::set_node_local_offset_symmetrical,
+        DEFVAL(true)
+    );
+    ClassDB::bind_method(
+        D_METHOD("commit_set_node_local_offset_symmetrical", "node_id", "offset", "mirror_partner"),
+        &FormScaffoldResource::commit_set_node_local_offset_symmetrical,
+        DEFVAL(true)
+    );
+    ClassDB::bind_method(
+        D_METHOD("mirror_node_spline_cage_to_partner", "node_id"),
+        &FormScaffoldResource::mirror_node_spline_cage_to_partner
+    );
     ClassDB::bind_method(D_METHOD("get_node_world_position", "node_id"), &FormScaffoldResource::get_node_world_position);
+    ClassDB::bind_method(D_METHOD("get_node_world_transform", "node_id"), &FormScaffoldResource::get_node_world_transform);
     ClassDB::bind_method(D_METHOD("get_node_name", "node_id"), &FormScaffoldResource::get_node_name);
+
+    ClassDB::bind_method(D_METHOD("convert_node_to_spline_cage", "node_id", "meridians", "latitudes"), &FormScaffoldResource::convert_node_to_spline_cage, DEFVAL(4), DEFVAL(1));
+    ClassDB::bind_method(D_METHOD("is_node_spline_cage", "node_id"), &FormScaffoldResource::is_node_spline_cage);
+    ClassDB::bind_method(D_METHOD("get_node_spline_cage", "node_id"), &FormScaffoldResource::get_node_spline_cage);
+    ClassDB::bind_method(D_METHOD("set_node_spline_cage", "node_id", "cage"), &FormScaffoldResource::set_node_spline_cage);
+    ClassDB::bind_method(D_METHOD("sync_node_cage_to_core", "node_id"), &FormScaffoldResource::sync_node_cage_to_core);
+
+    ClassDB::bind_method(D_METHOD("clear_scaffold"), &FormScaffoldResource::clear_scaffold);
+    ClassDB::bind_method(D_METHOD("add_scaffold_node", "name", "parent_id", "primitive_type", "local_offset", "half_extents"), &FormScaffoldResource::add_scaffold_node, DEFVAL(-1), DEFVAL(2), DEFVAL(Vector3()), DEFVAL(Vector3(0.15f, 0.20f, 0.15f)));
+    ClassDB::bind_method(D_METHOD("remove_scaffold_node", "node_id"), &FormScaffoldResource::remove_scaffold_node);
+    ClassDB::bind_method(D_METHOD("reparent_scaffold_node", "node_id", "new_parent_id"), &FormScaffoldResource::reparent_scaffold_node);
+    ClassDB::bind_method(D_METHOD("duplicate_node_mirrored_x", "node_id"), &FormScaffoldResource::duplicate_node_mirrored_x);
+    ClassDB::bind_method(D_METHOD("set_node_name", "node_id", "name"), &FormScaffoldResource::set_node_name);
+    ClassDB::bind_method(D_METHOD("set_node_primitive_type", "node_id", "primitive_type"), &FormScaffoldResource::set_node_primitive_type);
+    ClassDB::bind_method(D_METHOD("set_node_half_extents", "node_id", "half_extents"), &FormScaffoldResource::set_node_half_extents);
+    ClassDB::bind_method(D_METHOD("set_node_mass_and_support", "node_id", "mass_weight", "is_ground_support"), &FormScaffoldResource::set_node_mass_and_support);
+    ClassDB::bind_method(D_METHOD("set_node_socket_config", "node_id", "binding_mode", "axis_index", "lower_deg", "upper_deg"), &FormScaffoldResource::set_node_socket_config);
+    ClassDB::bind_method(D_METHOD("bind_node_ruler_axis", "node_id", "axis", "ruler_node_id", "multiplier"), &FormScaffoldResource::bind_node_ruler_axis, DEFVAL(0.5));
+    ClassDB::bind_method(D_METHOD("get_node_info", "node_id"), &FormScaffoldResource::get_node_info);
+    ClassDB::bind_method(D_METHOD("get_all_nodes_info"), &FormScaffoldResource::get_all_nodes_info);
+    ClassDB::bind_method(D_METHOD("_on_node_cage_changed", "node_id"), &FormScaffoldResource::_on_node_cage_changed);
 
     ClassDB::bind_method(D_METHOD("sample_scaffold_frame", "node_id", "u", "v"), &FormScaffoldResource::sample_scaffold_frame);
     ClassDB::bind_method(D_METHOD("get_balance_report"), &FormScaffoldResource::get_balance_report);
@@ -127,6 +170,23 @@ FormScaffoldResource::~FormScaffoldResource() {
     const godot::Callable cb(this, "_on_dependency_changed");
     if (ruler_graph_.is_valid() && ruler_graph_->is_connected("changed", cb)) ruler_graph_->disconnect("changed", cb);
     if (line_of_action_.is_valid() && line_of_action_->is_connected("changed", cb)) line_of_action_->disconnect("changed", cb);
+    _clear_node_cages();
+}
+
+void FormScaffoldResource::_clear_node_cages() {
+    for (auto &kv : node_cages_) {
+        if (kv.value.is_valid()) {
+            const godot::Callable cb = godot::Callable(this, "_on_node_cage_changed").bind(kv.key);
+            if (kv.value->is_connected("changed", cb)) {
+                kv.value->disconnect("changed", cb);
+            }
+        }
+    }
+    node_cages_.clear();
+}
+
+void FormScaffoldResource::_on_node_cage_changed(int p_node_id) {
+    sync_node_cage_to_core(p_node_id);
 }
 
 void FormScaffoldResource::_on_dependency_changed() {
@@ -252,12 +312,341 @@ void FormScaffoldResource::commit_set_node_local_offset(int p_node_id, const god
     }
 }
 
+void FormScaffoldResource::set_bilateral_symmetry_enabled(bool p_enabled) {
+    core_scaffold_.set_bilateral_symmetry_enabled(p_enabled);
+    emit_changed();
+}
+
+int FormScaffoldResource::get_node_symmetry_partner_id(int p_node_id) const {
+    if (p_node_id < 0) return -1;
+    const uint32_t pid = core_scaffold_.get_symmetry_partner_id(static_cast<uint32_t>(p_node_id));
+    return (pid == 0xFFFFFFFFu) ? -1 : static_cast<int>(pid);
+}
+
+void FormScaffoldResource::bind_symmetry_pair(int p_node_a, int p_node_b) {
+    if (p_node_a < 0 || p_node_b < 0) return;
+    core_scaffold_.bind_symmetry_pair(static_cast<uint32_t>(p_node_a), static_cast<uint32_t>(p_node_b));
+    emit_changed();
+}
+
+void FormScaffoldResource::auto_detect_symmetry_pairs() {
+    core_scaffold_.auto_detect_symmetry_pairs();
+    emit_changed();
+}
+
+void FormScaffoldResource::set_node_container_role(int p_node_id, int p_role) {
+    if (p_node_id < 0) return;
+    if (auto *n = core_scaffold_.get_node_mut(static_cast<uint32_t>(p_node_id))) {
+        n->container_role = static_cast<core::ScaffoldContainerRole>(std::clamp(p_role, 0, 4));
+        emit_changed();
+    }
+}
+
+void FormScaffoldResource::set_node_local_offset_symmetrical(
+    int p_node_id,
+    const godot::Vector3 &p_offset,
+    bool p_mirror_partner
+) {
+    if (p_node_id < 0) return;
+    core_scaffold_.set_node_local_offset_symmetrical(
+        static_cast<uint32_t>(p_node_id),
+        glm::vec3(p_offset.x, p_offset.y, p_offset.z),
+        p_mirror_partner
+    );
+    core_scaffold_.evaluate();
+    emit_changed();
+}
+
+void FormScaffoldResource::commit_set_node_local_offset_symmetrical(
+    int p_node_id,
+    const godot::Vector3 &p_offset,
+    bool p_mirror_partner
+) {
+    if (!p_mirror_partner || !core_scaffold_.is_bilateral_symmetry_enabled()) {
+        commit_set_node_local_offset(p_node_id, p_offset);
+        return;
+    }
+    const godot::Vector3 old_off = get_node_local_offset(p_node_id);
+    const int partner_id = get_node_symmetry_partner_id(p_node_id);
+    if (undo_redo_.is_valid()) {
+        undo_redo_->create_action(partner_id >= 0 ? "Move Symmetrical Scaffold Pair" : "Move Midline Scaffold Node");
+        undo_redo_->add_do_method(this, "set_node_local_offset_symmetrical", p_node_id, p_offset, true);
+        undo_redo_->add_undo_method(this, "set_node_local_offset_symmetrical", p_node_id, old_off, true);
+        undo_redo_->commit_action();
+    } else {
+        set_node_local_offset_symmetrical(p_node_id, p_offset, true);
+    }
+}
+
+bool FormScaffoldResource::mirror_node_spline_cage_to_partner(int p_node_id) {
+    if (p_node_id < 0) return false;
+    const int pid = get_node_symmetry_partner_id(p_node_id);
+    if (pid < 0) return false;
+    if (!core_scaffold_.mirror_spline_cage_to_partner(static_cast<uint32_t>(p_node_id))) {
+        return false;
+    }
+    if (const auto *pn = core_scaffold_.get_node(static_cast<uint32_t>(pid))) {
+        if (node_cages_.has(pid) && node_cages_[pid].is_valid()) {
+            node_cages_[pid]->set_from_core_cage(pn->spline_cage);
+        }
+    }
+    core_scaffold_.evaluate();
+    emit_changed();
+    return true;
+}
+
 godot::Vector3 FormScaffoldResource::get_node_world_position(int p_node_id) const {
     if (p_node_id < 0) return godot::Vector3();
     if (const auto *n = core_scaffold_.get_node(static_cast<uint32_t>(p_node_id))) {
         return glm3_to_gd(glm::vec3(n->world_transform[3]));
     }
     return godot::Vector3();
+}
+
+godot::Transform3D FormScaffoldResource::get_node_world_transform(int p_node_id) const {
+    if (p_node_id < 0) return godot::Transform3D();
+    if (const auto *n = core_scaffold_.get_node(static_cast<uint32_t>(p_node_id))) {
+        return glm4_to_gd(n->world_transform);
+    }
+    return godot::Transform3D();
+}
+
+bool FormScaffoldResource::convert_node_to_spline_cage(int p_node_id, int p_meridians, int p_latitudes) {
+    if (p_node_id < 0) return false;
+    const bool ok = core_scaffold_.convert_node_to_spline_cage(
+        static_cast<uint32_t>(p_node_id),
+        static_cast<uint32_t>(std::max(2, p_meridians)),
+        static_cast<uint32_t>(std::max(0, p_latitudes))
+    );
+    if (!ok) return false;
+
+    if (const auto *n = core_scaffold_.get_node(static_cast<uint32_t>(p_node_id))) {
+        godot::Ref<SplineCageVolumeResource> cage;
+        cage.instantiate();
+        cage->set_from_core_cage(n->spline_cage);
+        if (undo_redo_.is_valid()) cage->set_undo_redo(undo_redo_);
+        const godot::Callable cb = godot::Callable(this, "_on_node_cage_changed").bind(p_node_id);
+        if (!cage->is_connected("changed", cb)) cage->connect("changed", cb);
+        node_cages_[p_node_id] = cage;
+    }
+    core_scaffold_.evaluate();
+    emit_changed();
+    return true;
+}
+
+bool FormScaffoldResource::is_node_spline_cage(int p_node_id) const {
+    if (p_node_id < 0) return false;
+    if (const auto *n = core_scaffold_.get_node(static_cast<uint32_t>(p_node_id))) {
+        return n->type == core::ScaffoldPrimitiveType::PRIMITIVE_SPLINE_CAGE && n->spline_cage.is_valid();
+    }
+    return false;
+}
+
+godot::Ref<SplineCageVolumeResource> FormScaffoldResource::get_node_spline_cage(int p_node_id) const {
+    if (p_node_id < 0) return godot::Ref<SplineCageVolumeResource>();
+    if (node_cages_.has(p_node_id) && node_cages_[p_node_id].is_valid()) {
+        return node_cages_[p_node_id];
+    }
+    if (const auto *n = core_scaffold_.get_node(static_cast<uint32_t>(p_node_id))) {
+        if (n->type == core::ScaffoldPrimitiveType::PRIMITIVE_SPLINE_CAGE && n->spline_cage.is_valid()) {
+            godot::Ref<SplineCageVolumeResource> cage;
+            cage.instantiate();
+            cage->set_from_core_cage(n->spline_cage);
+            if (undo_redo_.is_valid()) cage->set_undo_redo(undo_redo_);
+            const godot::Callable cb = godot::Callable(const_cast<FormScaffoldResource *>(this), "_on_node_cage_changed").bind(p_node_id);
+            if (!cage->is_connected("changed", cb)) cage->connect("changed", cb);
+            node_cages_[p_node_id] = cage;
+            return cage;
+        }
+    }
+    return godot::Ref<SplineCageVolumeResource>();
+}
+
+void FormScaffoldResource::set_node_spline_cage(int p_node_id, const godot::Ref<SplineCageVolumeResource> &p_cage) {
+    if (p_node_id < 0 || p_cage.is_null()) return;
+    if (node_cages_.has(p_node_id) && node_cages_[p_node_id].is_valid()) {
+        const godot::Callable old_cb = godot::Callable(this, "_on_node_cage_changed").bind(p_node_id);
+        if (node_cages_[p_node_id]->is_connected("changed", old_cb)) {
+            node_cages_[p_node_id]->disconnect("changed", old_cb);
+        }
+    }
+    node_cages_[p_node_id] = p_cage;
+    const godot::Callable cb = godot::Callable(this, "_on_node_cage_changed").bind(p_node_id);
+    if (!p_cage->is_connected("changed", cb)) {
+        p_cage->connect("changed", cb);
+    }
+    sync_node_cage_to_core(p_node_id);
+}
+
+void FormScaffoldResource::clear_scaffold() {
+    _clear_node_cages();
+    core_scaffold_.clear();
+    if (!ruler_graph_.is_valid()) ruler_graph_.instantiate();
+    core_scaffold_.set_ruler_graph(ruler_graph_->get_core_graph());
+    core_scaffold_.evaluate();
+    emit_changed();
+}
+
+int FormScaffoldResource::add_scaffold_node(
+    const godot::String &p_name,
+    int p_parent_id,
+    int p_primitive_type,
+    const godot::Vector3 &p_local_offset,
+    const godot::Vector3 &p_half_extents
+) {
+    core::ScaffoldNodeEntry e{};
+    e.name         = p_name.utf8().get_data();
+    e.parent_id    = (p_parent_id < 0) ? 0xFFFFFFFFu : static_cast<uint32_t>(p_parent_id);
+    e.type         = static_cast<core::ScaffoldPrimitiveType>(std::clamp(p_primitive_type, 0, 7));
+    e.local_offset = glm::vec3(p_local_offset.x, p_local_offset.y, p_local_offset.z);
+    e.half_extents = glm::vec3(
+        std::max(0.01f, p_half_extents.x),
+        std::max(0.01f, p_half_extents.y),
+        std::max(0.01f, p_half_extents.z)
+    );
+    const uint32_t id = core_scaffold_.add_node(e);
+    core_scaffold_.evaluate();
+    emit_changed();
+    return static_cast<int>(id);
+}
+
+bool FormScaffoldResource::remove_scaffold_node(int p_node_id) {
+    if (p_node_id < 0) return false;
+    _clear_node_cages();
+    const bool ok = core_scaffold_.remove_node(static_cast<uint32_t>(p_node_id));
+    if (ok) {
+        core_scaffold_.evaluate();
+        emit_changed();
+    }
+    return ok;
+}
+
+bool FormScaffoldResource::reparent_scaffold_node(int p_node_id, int p_new_parent_id) {
+    if (p_node_id < 0) return false;
+    const uint32_t np = (p_new_parent_id < 0) ? 0xFFFFFFFFu : static_cast<uint32_t>(p_new_parent_id);
+    const bool ok = core_scaffold_.reparent_node(static_cast<uint32_t>(p_node_id), np);
+    if (ok) {
+        core_scaffold_.evaluate();
+        emit_changed();
+    }
+    return ok;
+}
+
+int FormScaffoldResource::duplicate_node_mirrored_x(int p_node_id) {
+    if (p_node_id < 0) return -1;
+    const uint32_t nid = core_scaffold_.duplicate_node_mirrored_x(static_cast<uint32_t>(p_node_id));
+    if (nid == 0xFFFFFFFFu) return -1;
+    core_scaffold_.evaluate();
+    emit_changed();
+    return static_cast<int>(nid);
+}
+
+void FormScaffoldResource::set_node_name(int p_node_id, const godot::String &p_name) {
+    if (p_node_id < 0) return;
+    if (auto *n = core_scaffold_.get_node_mut(static_cast<uint32_t>(p_node_id))) {
+        n->name = p_name.utf8().get_data();
+        emit_changed();
+    }
+}
+
+void FormScaffoldResource::set_node_primitive_type(int p_node_id, int p_primitive_type) {
+    if (p_node_id < 0) return;
+    if (auto *n = core_scaffold_.get_node_mut(static_cast<uint32_t>(p_node_id))) {
+        n->type = static_cast<core::ScaffoldPrimitiveType>(std::clamp(p_primitive_type, 0, 7));
+        core_scaffold_.evaluate();
+        emit_changed();
+    }
+}
+
+void FormScaffoldResource::set_node_half_extents(int p_node_id, const godot::Vector3 &p_half_extents) {
+    if (p_node_id < 0) return;
+    if (auto *n = core_scaffold_.get_node_mut(static_cast<uint32_t>(p_node_id))) {
+        n->half_extents = glm::vec3(
+            std::max(0.01f, p_half_extents.x),
+            std::max(0.01f, p_half_extents.y),
+            std::max(0.01f, p_half_extents.z)
+        );
+        core_scaffold_.evaluate();
+        emit_changed();
+    }
+}
+
+void FormScaffoldResource::set_node_mass_and_support(int p_node_id, real_t p_mass_weight, bool p_is_ground_support) {
+    if (p_node_id < 0) return;
+    if (auto *n = core_scaffold_.get_node_mut(static_cast<uint32_t>(p_node_id))) {
+        n->mass_weight       = std::max(0.01f, static_cast<float>(p_mass_weight));
+        n->is_ground_support = p_is_ground_support;
+        emit_changed();
+    }
+}
+
+void FormScaffoldResource::set_node_socket_config(
+    int p_node_id,
+    int p_binding_mode,
+    int p_axis_index,
+    real_t p_lower_deg,
+    real_t p_upper_deg
+) {
+    if (p_node_id < 0) return;
+    if (auto *n = core_scaffold_.get_node_mut(static_cast<uint32_t>(p_node_id))) {
+        n->socket.physics_binding_mode = static_cast<core::SocketPhysicsBindingMode>(std::clamp(p_binding_mode, 0, 6));
+        n->socket.joint_axis_index     = static_cast<uint8_t>(std::clamp(p_axis_index, 0, 2));
+        n->socket.joint_limit_lower    = static_cast<float>(std::min(p_lower_deg, p_upper_deg));
+        n->socket.joint_limit_upper    = static_cast<float>(std::max(p_lower_deg, p_upper_deg));
+        emit_changed();
+    }
+}
+
+void FormScaffoldResource::bind_node_ruler_axis(int p_node_id, int p_axis, int p_ruler_node_id, real_t p_multiplier) {
+    if (p_node_id < 0) return;
+    if (auto *n = core_scaffold_.get_node_mut(static_cast<uint32_t>(p_node_id))) {
+        const uint32_t rid = (p_ruler_node_id < 0) ? 0xFFFFFFFFu : static_cast<uint32_t>(p_ruler_node_id);
+        if (p_axis == 0)      { n->ruler_scale_x_id = rid; n->ruler_mult_x = static_cast<float>(p_multiplier); }
+        else if (p_axis == 1) { n->ruler_scale_y_id = rid; n->ruler_mult_y = static_cast<float>(p_multiplier); }
+        else                  { n->ruler_scale_z_id = rid; n->ruler_mult_z = static_cast<float>(p_multiplier); }
+        core_scaffold_.evaluate();
+        emit_changed();
+    }
+}
+
+godot::Dictionary FormScaffoldResource::get_node_info(int p_node_id) const {
+    godot::Dictionary d;
+    if (p_node_id < 0) return d;
+    if (const auto *n = core_scaffold_.get_node(static_cast<uint32_t>(p_node_id))) {
+        d["node_id"]               = static_cast<int64_t>(n->node_id);
+        d["parent_id"]             = (n->parent_id == 0xFFFFFFFFu) ? -1 : static_cast<int64_t>(n->parent_id);
+        d["name"]                  = godot::String::utf8(n->name.c_str());
+        d["primitive_type"]        = static_cast<int64_t>(n->type);
+        d["local_offset"]          = glm3_to_gd(n->local_offset);
+        d["half_extents"]          = glm3_to_gd(n->half_extents);
+        d["mass_weight"]           = static_cast<double>(n->mass_weight);
+        d["is_ground_support"]     = n->is_ground_support;
+        d["physics_binding_mode"]  = static_cast<int64_t>(n->socket.physics_binding_mode);
+        d["joint_axis_index"]      = static_cast<int64_t>(n->socket.joint_axis_index);
+        d["joint_limit_lower_deg"] = static_cast<double>(n->socket.joint_limit_lower);
+        d["joint_limit_upper_deg"] = static_cast<double>(n->socket.joint_limit_upper);
+        d["symmetry_pair_id"]      = (n->symmetry_pair_id == 0xFFFFFFFFu) ? -1 : static_cast<int64_t>(n->symmetry_pair_id);
+        d["container_role"]        = static_cast<int64_t>(n->container_role);
+    }
+    return d;
+}
+
+godot::TypedArray<godot::Dictionary> FormScaffoldResource::get_all_nodes_info() const {
+    godot::TypedArray<godot::Dictionary> out;
+    for (size_t i = 0u; i < core_scaffold_.nodes().size(); ++i) {
+        out.append(get_node_info(static_cast<int>(i)));
+    }
+    return out;
+}
+
+void FormScaffoldResource::sync_node_cage_to_core(int p_node_id) {
+    if (p_node_id < 0 || !node_cages_.has(p_node_id) || node_cages_[p_node_id].is_null()) return;
+    if (auto *n = core_scaffold_.get_node_mut(static_cast<uint32_t>(p_node_id))) {
+        n->spline_cage = node_cages_[p_node_id]->to_core_cage_float();
+        n->type        = core::ScaffoldPrimitiveType::PRIMITIVE_SPLINE_CAGE;
+        core_scaffold_.evaluate();
+        emit_changed();
+    }
 }
 
 godot::String FormScaffoldResource::get_node_name(int p_node_id) const {
@@ -362,6 +751,7 @@ godot::TypedArray<godot::Dictionary> FormScaffoldResource::build_skeleton_export
 }
 
 void FormScaffoldResource::setup_loomis_biped(LoomisBipedCanonPreset p_preset, real_t p_head_height_m) {
+    _clear_node_cages();
     core_scaffold_ = core::FormScaffoldCore::create_loomis_biped_scaffold(
         static_cast<core::LoomisBipedCanon>(p_preset),
         static_cast<float>(p_head_height_m)
@@ -372,6 +762,7 @@ void FormScaffoldResource::setup_loomis_biped(LoomisBipedCanonPreset p_preset, r
 }
 
 void FormScaffoldResource::setup_loomis_quadruped(real_t p_shoulder_height_m) {
+    _clear_node_cages();
     core_scaffold_ = core::FormScaffoldCore::create_loomis_quadruped_scaffold(static_cast<float>(p_shoulder_height_m));
     if (!ruler_graph_.is_valid()) ruler_graph_.instantiate();
     ruler_graph_->set_core_graph(core_scaffold_.get_ruler_graph());
@@ -379,6 +770,7 @@ void FormScaffoldResource::setup_loomis_quadruped(real_t p_shoulder_height_m) {
 }
 
 void FormScaffoldResource::setup_loomis_avian(real_t p_keel_length_m) {
+    _clear_node_cages();
     core_scaffold_ = core::FormScaffoldCore::create_loomis_avian_scaffold(static_cast<float>(p_keel_length_m));
     if (!ruler_graph_.is_valid()) ruler_graph_.instantiate();
     ruler_graph_->set_core_graph(core_scaffold_.get_ruler_graph());
@@ -386,6 +778,7 @@ void FormScaffoldResource::setup_loomis_avian(real_t p_keel_length_m) {
 }
 
 void FormScaffoldResource::setup_loomis_serpentine(real_t p_skull_length_m, int p_segments) {
+    _clear_node_cages();
     core_scaffold_ = core::FormScaffoldCore::create_loomis_serpentine_scaffold(
         static_cast<float>(p_skull_length_m),
         static_cast<uint32_t>(std::clamp(p_segments, 4, 24))

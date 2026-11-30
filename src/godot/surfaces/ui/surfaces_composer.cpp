@@ -2,6 +2,7 @@
 
 #include "surface_patch_control.h"
 #include "../coons_patch_3d_resource.h"
+#include "../cad_surface_resources.h"
 #include "../ideam_surfaces_plugin.h"
 #include "../nurbs_patch_3d_resource.h"
 #include "../surface_network_resource.h"
@@ -26,6 +27,9 @@ void SurfacesComposer::_bind_methods() {
     ClassDB::bind_method(D_METHOD("_on_new_nurbs_pressed"), &SurfacesComposer::_on_new_nurbs_pressed);
     ClassDB::bind_method(D_METHOD("_on_new_coons_pressed"), &SurfacesComposer::_on_new_coons_pressed);
     ClassDB::bind_method(D_METHOD("_on_new_network_pressed"), &SurfacesComposer::_on_new_network_pressed);
+    ClassDB::bind_method(D_METHOD("_on_new_loft_pressed"), &SurfacesComposer::_on_new_loft_pressed);
+    ClassDB::bind_method(D_METHOD("_on_new_revolve_pressed"), &SurfacesComposer::_on_new_revolve_pressed);
+    ClassDB::bind_method(D_METHOD("_on_new_birail_pressed"), &SurfacesComposer::_on_new_birail_pressed);
 }
 
 SurfacesComposer::SurfacesComposer() {
@@ -63,6 +67,9 @@ void SurfacesComposer::_populate_command_bar(HBoxContainer *p_custom_actions) {
 
     btn_new_nurbs_   = add_action_btn("+ NURBS Patch",   "surfaces.composer.new_nurbs",   "_on_new_nurbs_pressed");
     btn_new_coons_   = add_action_btn("+ Gordon/Coons",  "surfaces.composer.new_coons",   "_on_new_coons_pressed");
+    btn_new_loft_    = add_action_btn("+ Loft / Ruled",   "surfaces.composer.new_loft",    "_on_new_loft_pressed");
+    btn_new_revolve_ = add_action_btn("+ Revolve / Lathe", "surfaces.composer.new_revolve", "_on_new_revolve_pressed");
+    btn_new_birail_  = add_action_btn("+ Birail Sweep",   "surfaces.composer.new_birail",  "_on_new_birail_pressed");
     btn_new_network_ = add_action_btn("+ Surface Network", "surfaces.composer.new_network", "_on_new_network_pressed");
 }
 
@@ -98,6 +105,27 @@ void SurfacesComposer::_on_new_network_pressed() {
     net.instantiate();
     net->set_network_name("Surface Network");
     open_asset(net, "Networks");
+}
+
+void SurfacesComposer::_on_new_loft_pressed() {
+    Ref<LoftSurface3DResource> loft;
+    loft.instantiate();
+    loft->set_patch_name("Loft / Ruled Surface");
+    open_asset(loft, "Patches");
+}
+
+void SurfacesComposer::_on_new_revolve_pressed() {
+    Ref<RevolveSurface3DResource> rev;
+    rev.instantiate();
+    rev->set_patch_name("Revolve / Lathe Surface");
+    open_asset(rev, "Patches");
+}
+
+void SurfacesComposer::_on_new_birail_pressed() {
+    Ref<BirailSweepSurface3DResource> bi;
+    bi.instantiate();
+    bi->set_patch_name("Birail Sweep Surface");
+    open_asset(bi, "Patches");
 }
 
 SurfacesComposer *SurfacesComposer::get_or_create_shared_composer(Control *p_owner) {

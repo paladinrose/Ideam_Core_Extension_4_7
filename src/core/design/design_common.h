@@ -182,7 +182,8 @@ enum class SocketPhysicsBindingMode : uint8_t {
     PHYSICS_BIND_PIN_JOINT_3D          = 2, ///< Ball-and-socket / caster swivel (`PinJoint3D`)
     PHYSICS_BIND_HINGE_JOINT_3D        = 3, ///< Single-axis door/lid/wheel axle (`HingeJoint3D`)
     PHYSICS_BIND_SLIDER_JOINT_3D       = 4, ///< Linear drawer/piston slide (`SliderJoint3D`)
-    PHYSICS_BIND_GENERIC_6DOF_JOINT_3D = 5  ///< Spring/damped 6-DoF attachment (`Generic6DOFJoint3D`)
+    PHYSICS_BIND_GENERIC_6DOF_JOINT_3D = 5, ///< Spring/damped 6-DoF attachment (`Generic6DOFJoint3D`)
+    PHYSICS_BIND_CONE_TWIST_JOINT_3D   = 6  ///< Anatomical ball-and-socket with swing/twist cone limits (`ConeTwistJoint3D`)
 };
 
 /**
